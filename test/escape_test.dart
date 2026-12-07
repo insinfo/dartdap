@@ -13,8 +13,6 @@
 ///
 ///// This is tested against an OpenLDAP server
 ///
-import 'dart:math';
-
 import 'package:asn1lib/asn1lib.dart';
 import 'package:test/test.dart';
 import 'package:dartdap_plus/dartdap_plus.dart';
