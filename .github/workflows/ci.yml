@@ -10,10 +10,11 @@ env:
   PUB_ENVIRONMENT: bot.github
 
 jobs:
-  # Static analysis and the tests that do not need an LDAP server.
-  # Tests that need a running directory server are tagged 'integration' or
-  # are not tagged 'unit' (see test/README.md), and are not run here.
-  # Formatting is not checked: the upstream code base is not dart-formatted.
+  # Static analysis and all the tests. The tests that used to need an
+  # external directory server now start the in-memory LdapServer of the
+  # package; only the tests tagged 'needs_schema' (schema enforcement) are
+  # excluded. Formatting is not checked: the upstream code base is not
+  # dart-formatted.
   test:
     runs-on: ubuntu-latest
     strategy:
@@ -31,6 +32,6 @@ jobs:
       - name: Analyze code
         run: dart analyze
         if: always() && steps.install.outcome == 'success'
-      - name: Run unit tests
-        run: dart test -t unit -x integration
+      - name: Run tests
+        run: dart test -x needs_schema
         if: always() && steps.install.outcome == 'success'

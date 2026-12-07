@@ -79,6 +79,10 @@ Future purgeEntries(LdapConnection ldap, DN testDN) async {
 //----------------------------------------------------------------
 
 void main() async {
+  // in-memory LDAP server (see setup.dart)
+  setUpAll(startTestServer);
+  tearDownAll(stopTestServer);
+
   late LdapConnection ldap;
   final testDN = DN('ou=People,dc=example,dc=com');
 

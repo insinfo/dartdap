@@ -116,9 +116,7 @@ class LdapSocketException extends LdapException {
 class LdapSocketServerNotFoundException extends LdapSocketException {
   String remoteServer;
   LdapSocketServerNotFoundException(SocketException se, this.remoteServer)
-      : super(se, 'Server not found') {
-    assert(socketException.osError?.errorCode == 8);
-  }
+      : super(se, 'Server not found');
 
   @override
   String toString() => 'Cannot connect to $remoteServer';
@@ -137,9 +135,8 @@ class LdapSocketRefusedException extends LdapSocketException {
   LdapSocketRefusedException(
       SocketException se, this.remoteServer, this.remotePort)
       : super(se, 'Cannot establish connection') {
-    assert(socketException.osError != null);
-    assert(socketException.osError?.errorCode == 61);
-    localPort = socketException.port!;
+    // (the OS error code differs per platform: 61 macOS, 111 Linux, 10061 Windows)
+    localPort = socketException.port ?? 0;
   }
 
   @override

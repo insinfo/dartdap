@@ -1,13 +1,59 @@
 /// Test Setup Utilities
 ///
 
+import 'dart:io';
+
 import 'package:asn1lib/asn1lib.dart';
-import 'package:dartdap_plus/dartdap_plus.dart';
+import 'package:dartdap_plus/server.dart';
 import 'package:logging/logging.dart';
 import 'package:test/test.dart';
 
+/// The in-memory LDAP server used by the tests (see [startTestServer]).
+LdapServer? testServer;
+
+/// Starts (once per test file / isolate) an in-memory LDAP server with the
+/// base entries `dc=example,dc=com`, `ou=users` and `ou=groups`, and the
+/// administrator `cn=admin,dc=example,dc=com` / `password`. It listens on
+/// free ports, plain LDAP and LDAPS (test/etc/certs).
+///
+/// Call it first in `setUpAll` of every test file that needs a server, before
+/// [defaultConnection].
+Future<void> startTestServer() async {
+  if (testServer != null) return;
+  var directory = InMemoryDirectory(baseDns: ['dc=example,dc=com']);
+  directory.add(LdapEntry('dc=example,dc=com', {
+    'objectClass': ['top', 'domain'],
+    'dc': 'example',
+  }));
+  directory.add(LdapEntry('ou=users,dc=example,dc=com', {
+    'objectClass': ['top', 'organizationalUnit'],
+    'ou': 'users',
+  }));
+  directory.add(LdapEntry('ou=groups,dc=example,dc=com', {
+    'objectClass': ['top', 'organizationalUnit'],
+    'ou': 'groups',
+  }));
+  var server = LdapServer(directory, additionalBindCredentials: {'cn=admin,dc=example,dc=com': 'password'});
+  var certs = '${Directory.current.path}/test/etc/certs';
+  var cert = SelfSignedCertificate.fromPem(
+      File('$certs/cert.pem').readAsStringSync(), File('$certs/key.pem').readAsStringSync());
+  await server.listen(address: '127.0.0.1');
+  await server.listenSecure(cert.securityContext(), address: '127.0.0.1');
+  testServer = server;
+}
+
+/// Stops the server started by [startTestServer].
+Future<void> stopTestServer() async {
+  await testServer?.close();
+  testServer = null;
+}
+
 /// Set up Logging
-setupLogging() {
+var _loggingSetUp = false;
+
+void setupLogging() {
+  if (_loggingSetUp) return;
+  _loggingSetUp = true;
   hierarchicalLoggingEnabled = true;
 
   // Root level - all levels below inherit this.
@@ -27,17 +73,21 @@ setupLogging() {
   });
 }
 
-/// Default Connection used for tests
-/// Edit this to match your LDAP server settings
+/// Default Connection used for tests, to the server started by
+/// [startTestServer].
 /// This also calls setupLogging()
 LdapConnection defaultConnection({bool ssl = false}) {
   setupLogging();
+  var server = testServer;
+  if (server == null) {
+    throw StateError('Call startTestServer() (in setUpAll) before defaultConnection()');
+  }
 
   return LdapConnection(
-      host: 'localhost',
+      host: '127.0.0.1',
       password: 'password',
       bindDN: DN('cn=admin,dc=example,dc=com'),
-      port: ssl ? 1636 : 1389,
+      port: ssl ? server.securePort! : server.port!,
       ssl: ssl,
       // We ignore any certificate errors for testing purposes..
       badCertificateHandler: (cert) => true);

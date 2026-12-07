@@ -2,14 +2,14 @@
 
 > **Unofficial fork of [dartdap](https://github.com/wstrange/dartdap)**
 > (by Warren Strange and contributors), maintained for the Jubarte project.
-> It is based on dartdap 0.11.3 and adds extensible match filters and request
-> controls on every LDAP operation. All credit for the original library goes
+> It is based on dartdap 0.11.3 and adds extensible match filters, request
+> controls on every LDAP operation and an in-memory LDAP server for tests. All credit for the original library goes
 > to the dartdap authors (see [AUTHORS](AUTHORS) and [LICENSE](LICENSE)).
 > Source: https://github.com/insinfo/dartdap
 
 ```yaml
 dependencies:
-  dartdap_plus: ^0.12.0
+  dartdap_plus: ^0.13.0
 ```
 
 ```dart
@@ -69,6 +69,109 @@ await ldap.modify(userDn, [
   Modification.replace('unicodePwd', [utf16leQuotedPassword])
 ], controls: [PolicyHintsControl()]);
 ```
+
+### In-memory LDAP server (`package:dartdap_plus/server.dart`)
+
+A pure Dart LDAP v3 server for tests and development, in the spirit of the
+UnboundID `InMemoryDirectoryServer`: no Java, no Docker, no openssl.
+
+```dart
+import 'package:dartdap_plus/server.dart';
+
+var directory = InMemoryDirectory(baseDns: ['dc=example,dc=com']);
+directory.importLdif(File('seed.ldif').readAsStringSync());
+
+var server = LdapServer(directory,
+    interceptors: [MyRules()],
+    maxSizeLimit: 1000, // like AD: searches without paging stop at 1000
+    authenticationRequired: {LdapOperationType.search, LdapOperationType.modify},
+    additionalBindCredentials: {'cn=admin,dc=example,dc=com': 'secret'});
+
+var cert = SelfSignedCertificate.generate(commonName: 'localhost');
+await server.listen(port: 10389);                                // ldap://
+await server.listenSecure(cert.securityContext(), port: 10636); // ldaps://
+...
+await server.close();
+```
+
+* `LdapServer(InMemoryDirectory directory, {List<LdapServerInterceptor>? interceptors, int maxSizeLimit = 0, int maxPageSize = 0, bool allowAnonymousBind = true, Set<LdapOperationType>? authenticationRequired, int authenticationRequiredResultCode, String authenticationRequiredMessage, Map<String, String>? additionalBindCredentials, Set<String>? supportedControls})`
+  with `Future<int> listen({Object address = '127.0.0.1', int port = 0})`,
+  `Future<int> listenSecure(SecurityContext context, {Object address = '127.0.0.1', int port = 0})`,
+  `port`, `securePort`, `listeners`, `connectionCount` and `Future<void> close()`.
+  Many concurrent connections; bind (simple), search, add, modify, delete,
+  modify DN, compare, abandon, unbind and the "Who am I?" extended operation
+  (other extended operations get protocolError, as RFC 4511 requires, unless
+  an interceptor answers them). Request and response controls are decoded /
+  encoded; the simple paged results control (`1.2.840.113556.1.4.319`) is
+  implemented with cookies. Unsupported critical controls get
+  unavailableCriticalExtension.
+* `InMemoryDirectory({required List<String> baseDns, ...})`: schema-less
+  storage. Attribute names are case insensitive but keep their original
+  spelling; DNs are normalized (`DistinguishedName`); values use
+  caseIgnoreMatch, except `caseExactAttributes` (byte-wise) and `dnAttributes`
+  (DN matching). Direct API (no interceptors, no authentication): `add`,
+  `modify`, `delete`, `modifyDn`, `compare`, `search(baseDn, {scope, filter, attributes, sizeLimit})`
+  (`*`, `+`, `1.1`, operational attributes), `getEntry`, `checkPassword`,
+  `importLdif`, `exportLdif`, `rootDse`. Failures throw `LdapServerException`
+  with the LDAP result code.
+* Filters: and, or, not, equality, substrings, `>=`, `<=` (numeric for
+  integers), present, approx and extensible match with
+  `LDAP_MATCHING_RULE_IN_CHAIN` (`1.2.840.113556.1.4.1941`, real nested
+  membership), `BIT_AND` (`.803`), `BIT_OR` (`.804`), the standard
+  caseIgnore / caseExact / distinguishedName / integer / octetString rules,
+  `:dn` and custom rules (`directory.matchingRules[oid] = ...`).
+* LDIF: `LdifReader.parse` / `parseEntries` (base64 `::`, folded lines,
+  comments, raw UTF-8, `changetype` add / delete / modify / moddn) and
+  `LdifWriter`.
+* `SelfSignedCertificate.generate({commonName, organization, dnsNames, ipAddresses, validity, keySize})`:
+  RSA key and X.509 v3 certificate in pure Dart (pointycastle + asn1lib), with
+  `certificatePem`, `privateKeyPem`, `securityContext()` and
+  `clientSecurityContext()`.
+
+#### Interceptors
+
+`LdapServerInterceptor` has a `process*Request` and a `process*Result` hook per
+operation (bind, search, add, modify, delete, modifyDn, compare, extended) and
+`processSearchEntry`, like the UnboundID `InMemoryOperationInterceptor`. A
+request hook can change the request (`op.dn`, `op.filter`,
+`op.modifications`, ...), refuse it with any result code and diagnostic
+message (`op.reject(code, message)` or `throw LdapServerException(...)`) or
+answer it itself (`op.respond(...)`, `op.respondWithEntries(...)`). Result
+hooks can change the result; `processSearchEntry` can change or drop each
+entry. `op.context.isSecure` tells whether the connection is LDAPS and
+`op.context.bindDn` which DN is bound.
+
+```dart
+/// Refuses the bind of accounts that must change their password, with the
+/// Active Directory message (result 49, data 773).
+class MustChangePassword extends LdapServerInterceptor {
+  @override
+  void processBindRequest(BindOperation op) {
+    var entry = op.directory.getEntry(op.dn);
+    if (entry != null &&
+        op.directory.checkPassword(op.dn, op.password) &&
+        entry.getString('pwdLastSet') == '0') {
+      op.reject(ResultCode.INVALID_CREDENTIALS,
+          '80090308: LdapErr: DSID-0C09044E, comment: AcceptSecurityContext error, data 773, v4563');
+    }
+  }
+
+  @override
+  void processModifyRequest(ModifyOperation op) {
+    var setsPassword = op.modifications
+        .any((m) => m.attributeName.toLowerCase() == 'unicodepwd');
+    if (setsPassword && !op.context.isSecure) {
+      op.reject(ResultCode.UNWILLING_TO_PERFORM, '0000001F: password changes need LDAPS');
+    }
+  }
+}
+```
+
+See [example/ldap_server.dart](example/ldap_server.dart) and
+`test/server_e2e_test.dart` (an interceptor that imitates Active Directory:
+UPN / `DOMAIN\login` binds, `data 533` / `data 773`, `unicodePwd` only over
+TLS in UTF-16LE quotes, computed `memberOf`, unknown attributes refused,
+unique logins).
 
 ---
 

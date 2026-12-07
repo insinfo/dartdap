@@ -6,6 +6,10 @@ import 'package:test/test.dart';
 import 'setup.dart';
 
 void main() {
+  // in-memory LDAP server (see setup.dart)
+  setUpAll(startTestServer);
+  tearDownAll(stopTestServer);
+
   late LdapConnection ldap;
   var testUserDN = DN('cn=testuser,ou=users,dc=example,dc=com');
   final file = File('test/etc/dart.jpeg'); // Ensure this file exists

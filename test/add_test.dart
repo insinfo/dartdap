@@ -56,6 +56,10 @@ Future purgeEntries(LdapConnection ldap, DN testPersonDN, DN branchDN) async {
 //----------------------------------------------------------------
 
 void main() {
+  // in-memory LDAP server (see setup.dart)
+  setUpAll(startTestServer);
+  tearDownAll(stopTestServer);
+
   late LdapConnection ldap;
 
   setUpAll(() async {
@@ -95,7 +99,10 @@ void main() {
 
   //----------------
 
-  test('adding an entry with missing mandatory attribute fails', () async {
+  // Needs schema checking (objectClass 'person' requires 'sn'), which the
+  // schema-less in-memory test server does not do. Run it against a real
+  // server with: dart test -t needs_schema
+  test('adding an entry with missing mandatory attribute fails', tags: ['needs_schema'], () async {
     // Attempt to add the test person missing a mandatory attribute
 
     final attrsMissingMandatory = {

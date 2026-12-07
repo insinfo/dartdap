@@ -17,6 +17,10 @@ const bool KEEP_ENTRIES_FOR_DEBUGGING = false;
 final testDN = DN('dc=example,dc=com');
 
 void main() async {
+  // in-memory LDAP server (see setup.dart)
+  setUpAll(startTestServer);
+  tearDownAll(stopTestServer);
+
   late LdapConnection ldap;
   // Normally, unit tests open the LDAP connection in the [setUp]
   // and close the connection in the [tearDown] functions.

@@ -8,6 +8,10 @@ import 'package:dartdap_plus/dartdap_plus.dart';
 import 'setup.dart';
 
 void main() {
+  // in-memory LDAP server (see setup.dart)
+  setUpAll(startTestServer);
+  tearDownAll(stopTestServer);
+
   late LdapConnection ldap;
 
   setUpAll(() async {

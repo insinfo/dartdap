@@ -3,6 +3,10 @@ import 'package:dartdap_plus/dartdap_plus.dart';
 import 'setup.dart';
 
 void main() async {
+  // in-memory LDAP server (see setup.dart)
+  setUpAll(startTestServer);
+  tearDownAll(stopTestServer);
+
   late LdapConnection ldap;
 
   final testCN = 'téstè  (testy)';

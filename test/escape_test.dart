@@ -20,6 +20,10 @@ import '../example/pool.dart';
 import 'setup.dart';
 
 void main() async {
+  // in-memory LDAP server (see setup.dart)
+  setUpAll(startTestServer);
+  tearDownAll(stopTestServer);
+
   late LdapConnection ldap;
 
   // \2C is a comma
@@ -225,8 +229,8 @@ void main() async {
 
     // make a new ldap connection for testing the bind
     var l = LdapConnection(
-        host: 'localhost',
-        port: 1636,
+        host: '127.0.0.1',
+        port: testServer!.securePort!,
         ssl: true,
         // We ignore any certificate errors for testing purposes..
         badCertificateHandler: (cert) => true);

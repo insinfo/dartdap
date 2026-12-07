@@ -1,4 +1,26 @@
 # Change Log
+## 0.13.0
+
+- In-memory LDAP v3 server for tests and development, in `package:dartdap_plus/server.dart`:
+  - `LdapServer`: plain LDAP and LDAPS listeners, concurrent connections; bind (simple), search,
+    add, modify, delete, modify DN, compare, abandon, unbind and "Who am I?"; request / response
+    controls; simple paged results with cookies; size limits; authentication requirements;
+    extra bind credentials; unsupported critical controls refused.
+  - `InMemoryDirectory`: schema-less entries with case insensitive attribute names (original
+    spelling kept), normalized DNs, scopes, size limit, attribute selection (`*`, `+`, `1.1`,
+    operational attributes), every filter type including extensible match with
+    LDAP_MATCHING_RULE_IN_CHAIN, BIT_AND and BIT_OR, root DSE, LDIF import / export.
+  - Interceptors (`LdapServerInterceptor`) before / after every operation and per search entry.
+  - `LdifReader` / `LdifWriter`, `DistinguishedName`, `BerElement`, `LdapServerCodec`.
+  - `SelfSignedCertificate`: RSA + X.509 v3 certificate generated in pure Dart (pointycastle).
+- New dependency: `pointycastle`.
+- Client: socket errors are mapped to `LdapSocketRefusedException` /
+  `LdapSocketServerNotFoundException` on Linux and Windows too (only macOS error codes were
+  recognized), and the macOS-only asserts in those exceptions were removed.
+- Tests: the former integration tests (add, bind, delete, search, pool, escape, binary, abandon,
+  non-ASCII, integration, health check) now run against the in-memory server, in CI. The test
+  certificate was regenerated (valid until 2126).
+
 ## 0.12.0 (dartdap_plus)
 
 First release of `dartdap_plus`, an unofficial fork of dartdap 0.11.3

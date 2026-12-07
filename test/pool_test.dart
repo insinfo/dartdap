@@ -8,6 +8,10 @@ import 'setup.dart';
 final testDN = DN('dc=example,dc=com');
 
 void main() async {
+  // in-memory LDAP server (see setup.dart)
+  setUpAll(startTestServer);
+  tearDownAll(stopTestServer);
+
   late LdapConnection ldap;
   late LdapConnectionPool pool;
 

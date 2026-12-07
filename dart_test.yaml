@@ -1,7 +1,6 @@
-#on_platform:
-#  no_anon_ops:
-#    skip: "Directory does not support anonymous operations"
-
 tags:
+  # tests that need no external server (unit tests and in-memory server tests)
   unit: {}
   integration: {}
+  # needs a directory server that enforces a schema (not the in-memory one)
+  needs_schema: {}

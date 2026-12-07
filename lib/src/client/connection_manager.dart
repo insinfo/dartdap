@@ -183,6 +183,17 @@ class ConnectionManager {
 
   static const _connectionTimeout = Duration(seconds: 30);
 
+  // 'Connection refused' on macOS (61), Linux (111) and Windows (10061 /
+  // ERROR_CONNECTION_REFUSED 1225).
+  static bool _isConnectionRefused(SocketException e) =>
+      const {61, 111, 10061, 1225}.contains(e.osError?.errorCode);
+
+  // Host name lookup failures: macOS EAI_NONAME (8), Linux EAI_NONAME (-2) /
+  // EAI_AGAIN (-3), Windows WSAHOST_NOT_FOUND (11001) / WSANO_DATA (11004).
+  static bool _isHostNotFound(SocketException e) =>
+      e.message.startsWith('Failed host lookup') ||
+      const {8, -2, -3, -5, 11001, 11004}.contains(e.osError?.errorCode);
+
   Future<ConnectionManager> connect() async {
     try {
       if (isClosed()) {
@@ -207,16 +218,11 @@ class ConnectionManager {
       // For known error conditions (e.g. when the socket cannot be created)
       // throw a more meaningful exception. Otherwise, just rethrow it.
 
-      if (e.osError != null) {
-        if (e.osError?.errorCode == 61) {
-          // errorCode 61 = 'Connection refused'
-          throw LdapSocketRefusedException(
-              e, _connection.host, _connection.port);
-        }
-        if (e.osError?.errorCode == 8) {
-          // errorCode 8 = 'nodename nor server name provided, or not known'
-          throw LdapSocketServerNotFoundException(e, _connection.host);
-        }
+      if (_isConnectionRefused(e)) {
+        throw LdapSocketRefusedException(e, _connection.host, _connection.port);
+      }
+      if (_isHostNotFound(e)) {
+        throw LdapSocketServerNotFoundException(e, _connection.host);
       }
       rethrow;
     } catch (e) {
@@ -278,15 +284,10 @@ class ConnectionManager {
       // Thrown a specific subclass of LdapSocketException if possible,
       // otherwise throw it as a generic LdapSocketException.
 
-      if (error.osError != null) {
-        if (error.osError?.errorCode == 61) {
-          // errorCode 61 = 'Connection refused'
-          throw LdapSocketRefusedException(
-              error, _connection.host, _connection.port);
-        } else if (error.osError?.errorCode == 8) {
-          // errorCode 8 = 'nodename nor server name provided, or not known'
-          throw LdapSocketServerNotFoundException(error, _connection.host);
-        }
+      if (_isConnectionRefused(error)) {
+        throw LdapSocketRefusedException(error, _connection.host, _connection.port);
+      } else if (_isHostNotFound(error)) {
+        throw LdapSocketServerNotFoundException(error, _connection.host);
       }
       throw LdapSocketException(error);
     } else {

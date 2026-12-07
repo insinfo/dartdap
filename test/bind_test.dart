@@ -126,10 +126,18 @@ Future<void> _doBind(LdapConnection ldap, DN testDN) async {
 //----------------------------------------------------------------
 
 void main() async {
+  // in-memory LDAP server (see setup.dart)
+  setUpAll(startTestServer);
+  tearDownAll(stopTestServer);
+
   // Get the configurations for the two types of connections
 
-  final normal = defaultConnection(ssl: false);
-  final secure = defaultConnection(ssl: true);
+  late LdapConnection normal;
+  late LdapConnection secure;
+  setUpAll(() {
+    normal = defaultConnection(ssl: false);
+    secure = defaultConnection(ssl: true);
+  });
 
   //================================================================
   group(
@@ -298,7 +306,7 @@ void main() async {
     });
 
     test('using LDAP on non-existent port', () async {
-      var bad = LdapConnection(host: 'localhost', ssl: false, port: 6666);
+      var bad = LdapConnection(host: normal.host, ssl: false, port: 6666);
 
       try {
         await bad.open();
@@ -311,7 +319,7 @@ void main() async {
     });
 
     test('using LDAPS on non-existent port', () async {
-      var bad = LdapConnection(host: 'localhost', ssl: true, port: 6666);
+      var bad = LdapConnection(host: normal.host, ssl: true, port: 6666);
 
       try {
         await bad.open();
@@ -363,9 +371,9 @@ void main() async {
       var ldap = LdapConnection(
           bindDN: DN('uid=badDN'),
           password: 'foo',
-          host: 'localhost',
+          host: normal.host,
           ssl: false,
-          port: 1389);
+          port: normal.port);
 
       expect(ldap.isBound, isFalse);
       expect(ldap.state, equals(ConnectionState.closed));

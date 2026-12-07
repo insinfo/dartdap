@@ -6,6 +6,10 @@ import 'package:dartdap_plus/dartdap_plus.dart';
 import 'setup.dart';
 
 void main() {
+  // in-memory LDAP server (see setup.dart)
+  setUpAll(startTestServer);
+  tearDownAll(stopTestServer);
+
   /*
   test('Escape ldap search string test', () {
     expect(_LdapUtil.escapeString('F*F'), equals('F\\2aF'));
@@ -63,8 +67,7 @@ void main() {
     expect(m2, containsPair('objectclass', Attribute('objectclass', ['top', 'inetorgperson'])));
   });
 
-  // These tests need a running LDAP server (see test/README.md).
-  group('LdapConnection Health Check Tests', tags: ['integration'], () {
+  group('LdapConnection Health Check Tests', () {
     test('Health check on a healthy, bound connection', () async {
       final ldap = defaultConnection();
       try {
