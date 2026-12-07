@@ -8,6 +8,7 @@ import '../core/filter.dart';
 import 'distinguished_name.dart';
 import 'in_memory_directory.dart';
 import 'ldap_entry.dart';
+import 'schema/matching.dart';
 
 /// A custom extensible match rule.
 ///
@@ -38,11 +39,15 @@ class MatchingRules {
 /// with three-valued logic (RFC 4511 section 4.5.1.7): `true`, `false` or
 /// `null` (Undefined).
 ///
-/// Matching (no schema): values are compared with caseIgnoreMatch (trimmed,
-/// spaces collapsed, case insensitive), except attributes in
+/// Matching: values are compared with the matcher of the attribute
+/// ([InMemoryDirectory.matcherFor]): without a schema, caseIgnoreMatch
+/// (trimmed, spaces collapsed, case insensitive), except attributes in
 /// [InMemoryDirectory.caseExactAttributes] (byte-wise) and
-/// [InMemoryDirectory.dnAttributes] (distinguishedNameMatch). Ordering
-/// filters compare integers numerically when both sides are integers.
+/// [InMemoryDirectory.dnAttributes] (distinguishedNameMatch); with a
+/// schema, the matching rules of the schema. Ordering filters use the
+/// schema ORDERING rule, or compare integers numerically when both sides
+/// are integers. Approximate filters (`~=`) compare words by their Soundex
+/// code ([ApproximateMatch]).
 class FilterEvaluator {
   final InMemoryDirectory directory;
   FilterEvaluator(this.directory);
@@ -78,8 +83,9 @@ class FilterEvaluator {
         return _anyValue(entry, filter.attributeName!,
             (v) => valuesEqual(filter.attributeName!, v, assertionBytes(filter.assertionValue)));
       case Filter.TYPE_APPROXIMATE_MATCH:
-        var a = _approx(assertionBytes(filter.assertionValue));
-        return _anyValue(entry, filter.attributeName!, (v) => _approx(v) == a);
+        var a = assertionBytes(filter.assertionValue);
+        var m = directory.matcherFor(filter.attributeName!);
+        return _anyValue(entry, filter.attributeName!, (v) => m.equals(v, a) || ApproximateMatch.matches(v, a));
       case Filter.TYPE_GREATER_OR_EQUAL:
         return _anyValue(entry, filter.attributeName!,
             (v) => compareValues(filter.attributeName!, v, assertionBytes(filter.assertionValue)) >= 0);
@@ -123,20 +129,14 @@ class FilterEvaluator {
   }
 
   /// Equality of two values of [attribute] according to its matching rule.
-  bool valuesEqual(String attribute, List<int> a, List<int> b) {
-    var name = _baseName(attribute).toLowerCase();
-    if (directory.caseExactAttributes.contains(name)) return ldapBytesEqual(a, b);
-    var sa = utf8.decode(a, allowMalformed: true);
-    var sb = utf8.decode(b, allowMalformed: true);
-    if (directory.dnAttributes.contains(name)) {
-      return DistinguishedName.equal(sa, sb);
-    }
-    return AttributeTypeAndValue.normalizeValue(sa) == AttributeTypeAndValue.normalizeValue(sb);
-  }
+  bool valuesEqual(String attribute, List<int> a, List<int> b) => directory.matcherFor(attribute).equals(a, b);
 
-  /// Ordering of two values: numeric if both are integers, otherwise
-  /// caseIgnore (or byte-wise for case exact attributes) string ordering.
+  /// Ordering of two values: the schema ORDERING rule when there is one;
+  /// otherwise numeric if both are integers, else caseIgnore (or byte-wise
+  /// for case exact attributes) string ordering.
   int compareValues(String attribute, List<int> a, List<int> b) {
+    var ordering = directory.orderingMatcherFor(attribute);
+    if (ordering != null) return ordering.compare(a, b);
     var sa = utf8.decode(a, allowMalformed: true).trim();
     var sb = utf8.decode(b, allowMalformed: true).trim();
     var ia = BigInt.tryParse(sa);
@@ -148,10 +148,9 @@ class FilterEvaluator {
     return AttributeTypeAndValue.normalizeValue(sa).compareTo(AttributeTypeAndValue.normalizeValue(sb));
   }
 
-  static String _approx(List<int> v) => AttributeTypeAndValue.normalizeValue(utf8.decode(v, allowMalformed: true))
-      .replaceAll(RegExp(r'[\s\-_.]'), '');
-
   bool _substring(SubstringFilter f, Uint8List value) {
+    var m = directory.substringMatcherFor(f.attributeName!);
+    if (m != null) return m.matchesSubstring(value, f.initial, f.any, f.finalString);
     var exact = directory.caseExactAttributes.contains(_baseName(f.attributeName!).toLowerCase());
     String norm(String s) => exact ? s : s.replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
     var v = norm(utf8.decode(value, allowMalformed: true).trim());
@@ -204,7 +203,7 @@ class FilterEvaluator {
             });
             break;
           default:
-            var cmp = _simpleRule(rule);
+            var cmp = _simpleRule(rule) ?? _schemaRule(rule);
             if (cmp == null) return null; // unknown matching rule: Undefined
             if (attr != null) {
               result = _anyValue(entry, attr, (v) => cmp(v, value));
@@ -216,7 +215,7 @@ class FilterEvaluator {
     }
     if (result != true && f.dnAttributes) {
       // also match the attributes of the entry's DN (RFC 4511 4.5.1.7.7)
-      var cmp = rule == null ? null : _simpleRule(rule);
+      var cmp = rule == null ? null : _simpleRule(rule) ?? _schemaRule(rule);
       for (var rdn in entry.parsedDn.rdns) {
         for (var ava in rdn.components) {
           if (attr != null && ava.type.toLowerCase() != attr.toLowerCase()) continue;
@@ -227,6 +226,11 @@ class FilterEvaluator {
       }
     }
     return result;
+  }
+
+  static bool Function(List<int>, List<int>)? _schemaRule(String rule) {
+    var m = ValueMatcher.forRule(rule);
+    return m?.equals;
   }
 
   static bool Function(List<int>, List<int>)? _simpleRule(String rule) {

@@ -99,10 +99,9 @@ void main() {
 
   //----------------
 
-  // Needs schema checking (objectClass 'person' requires 'sn'), which the
-  // schema-less in-memory test server does not do. Run it against a real
-  // server with: dart test -t needs_schema
-  test('adding an entry with missing mandatory attribute fails', tags: ['needs_schema'], () async {
+  // Needs schema checking (objectClass 'person' requires 'sn'): the test
+  // server enforces Schema.standard().
+  test('adding an entry with missing mandatory attribute fails', () async {
     // Attempt to add the test person missing a mandatory attribute
 
     final attrsMissingMandatory = {

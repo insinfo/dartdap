@@ -530,6 +530,9 @@ class _Connection {
     }
     var op = AddOperation(context, id, controls, entry);
     var result = await _before(op, (i, o) => i.processAddRequest(o), (o) {
+      for (var a in o.entry.attributeNames) {
+        if (o.clientAttributeNames.contains(a.toLowerCase())) directory.checkClientModifiable(a);
+      }
       directory.add(o.entry);
       return LdapOperationResult.success();
     });
@@ -548,6 +551,11 @@ class _Connection {
     }
     var op = ModifyOperation(context, id, controls, c[0].asString, mods);
     var result = await _before(op, (i, o) => i.processModifyRequest(o), (o) {
+      for (var m in o.modifications) {
+        if (o.clientAttributeNames.contains(m.attributeName.toLowerCase())) {
+          directory.checkClientModifiable(m.attributeName);
+        }
+      }
       directory.modify(o.dn, o.modifications);
       return LdapOperationResult.success();
     });

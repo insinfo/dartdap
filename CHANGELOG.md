@@ -1,4 +1,30 @@
 # Change Log
+## 0.14.0
+
+- LDAP schema (RFC 4512) for the in-memory server, in `package:dartdap_plus/server.dart`:
+  - `Schema` with `AttributeTypeDefinition`, `ObjectClassDefinition`, `SyntaxDefinition`,
+    `MatchingRuleDefinition` and `DitContentRuleDefinition`; inheritance resolution, validation of
+    the references, RFC 4512 serialization.
+  - Reading of OpenLDAP schema files (with `objectidentifier` macros) and LDIF subschema entries
+    (including `cn=config` `olc*` values): `Schema.parse`, `addDefinitions`, `toLdif`.
+  - Bundled schemas: `Schema.standard()` (RFC 4512 / 4519 / 4524 / 2798 / 2307, OpenLDAP
+    compatible) and `Schema.activeDirectory()` (subset of the Windows Server 2008 R2 schema from
+    [MS-ADA1..3] / [MS-ADSC]: 24 classes, 497 attributes, system auxiliary classes as DIT content
+    rules), with `ActiveDirectorySchemaInfo` metadata. Generator: `tool/generate_ad_schema.dart`.
+  - `InMemoryDirectory(schema:, enforceSchema:, subschemaSubentryDn:)`: optional checking of add,
+    modify and modify DN (object classes, structural chain, MUST / MAY, DIT content rules,
+    SINGLE-VALUE, syntaxes, structural class changes, RDN, optional length bounds) with the standard
+    result codes; the server refuses client values of NO-USER-MODIFICATION attributes
+    (`AddOperation.clientAttributeNames`, `ModifyOperation.clientAttributeNames`).
+  - Schema aware matching (`InMemoryDirectory.matcherFor`, `ValueMatcher`, `LdapSyntaxes`,
+    `MatchingRuleIds`): equality, ordering, substrings and extensible match with the schema rules or
+    the default rule of the syntax.
+  - Subschema subentry `cn=Subschema` and `subschemaSubentry` in the root DSE and entries.
+- Approximate match (`~=`) compares words by Soundex (`ApproximateMatch`), besides the previous
+  "same letters" rule.
+- Root DSE attributes are returned with `*` even when the schema makes them operational.
+- Tests: the test server enforces `Schema.standard()`; the former `needs_schema` test runs in CI.
+
 ## 0.13.0
 
 - In-memory LDAP v3 server for tests and development, in `package:dartdap_plus/server.dart`:

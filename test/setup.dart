@@ -11,7 +11,8 @@ import 'package:test/test.dart';
 /// The in-memory LDAP server used by the tests (see [startTestServer]).
 LdapServer? testServer;
 
-/// Starts (once per test file / isolate) an in-memory LDAP server with the
+/// Starts (once per test file / isolate) an in-memory LDAP server that
+/// enforces the standard schema ([Schema.standard]), with the
 /// base entries `dc=example,dc=com`, `ou=users` and `ou=groups`, and the
 /// administrator `cn=admin,dc=example,dc=com` / `password`. It listens on
 /// free ports, plain LDAP and LDAPS (test/etc/certs).
@@ -20,7 +21,7 @@ LdapServer? testServer;
 /// [defaultConnection].
 Future<void> startTestServer() async {
   if (testServer != null) return;
-  var directory = InMemoryDirectory(baseDns: ['dc=example,dc=com']);
+  var directory = InMemoryDirectory(baseDns: ['dc=example,dc=com'], schema: Schema.standard());
   directory.add(LdapEntry('dc=example,dc=com', {
     'objectClass': ['top', 'domain'],
     'dc': 'example',

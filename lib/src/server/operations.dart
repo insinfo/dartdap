@@ -53,6 +53,11 @@ class LdapClientContext {
       'LdapClientContext(#$connectionId ${remoteAddress.address}:$remotePort, secure=$isSecure, bindDn=$_bindDn)';
 }
 
+String _base(String attribute) {
+  var i = attribute.indexOf(';');
+  return (i < 0 ? attribute : attribute.substring(0, i)).toLowerCase();
+}
+
 /// Sets the bind DN of a context (used by the server).
 void setContextBindDn(LdapClientContext c, String dn) => c._bindDn = dn;
 
@@ -188,7 +193,14 @@ class SearchOperation extends LdapOperation {
 /// An add request.
 class AddOperation extends LdapOperation {
   LdapEntry entry;
-  AddOperation(super.context, super.messageId, super.requestControls, this.entry);
+
+  /// Lower case names of the attributes sent by the client (attributes
+  /// added later by interceptors are not in it). The server refuses client
+  /// values of NO-USER-MODIFICATION attributes of an enforced schema.
+  final Set<String> clientAttributeNames;
+
+  AddOperation(super.context, super.messageId, super.requestControls, this.entry)
+      : clientAttributeNames = entry.attributeNames.map((n) => _base(n)).toSet();
 
   @override
   LdapOperationType get type => LdapOperationType.add;
@@ -198,7 +210,13 @@ class AddOperation extends LdapOperation {
 class ModifyOperation extends LdapOperation {
   String dn;
   List<Modification> modifications;
-  ModifyOperation(super.context, super.messageId, super.requestControls, this.dn, this.modifications);
+
+  /// Lower case names of the attributes modified by the client (see
+  /// [AddOperation.clientAttributeNames]).
+  final Set<String> clientAttributeNames;
+
+  ModifyOperation(super.context, super.messageId, super.requestControls, this.dn, this.modifications)
+      : clientAttributeNames = modifications.map((m) => _base(m.attributeName)).toSet();
 
   @override
   LdapOperationType get type => LdapOperationType.modify;

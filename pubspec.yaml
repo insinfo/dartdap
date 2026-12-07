@@ -1,8 +1,8 @@
 name: dartdap_plus
-version: 0.13.0
+version: 0.14.0
 description: >
   Unofficial fork of dartdap: LDAP v3 client for Dart with extensible match filters and controls on
-  every operation, plus an in-memory LDAP server (LDIF, interceptors, LDAPS) for tests.
+  every operation, plus an in-memory LDAP server (schema, LDIF, interceptors, LDAPS) for tests.
 homepage: https://github.com/insinfo/dartdap
 repository: https://github.com/insinfo/dartdap
 issue_tracker: https://github.com/insinfo/dartdap/issues

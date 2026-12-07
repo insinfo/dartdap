@@ -11,9 +11,8 @@ env:
 
 jobs:
   # Static analysis and all the tests. The tests that used to need an
-  # external directory server now start the in-memory LdapServer of the
-  # package; only the tests tagged 'needs_schema' (schema enforcement) are
-  # excluded. Formatting is not checked: the upstream code base is not
+  # external directory server start the in-memory LdapServer of the
+  # package. Formatting is not checked: the upstream code base is not
   # dart-formatted.
   test:
     runs-on: ubuntu-latest
@@ -33,5 +32,5 @@ jobs:
         run: dart analyze
         if: always() && steps.install.outcome == 'success'
       - name: Run tests
-        run: dart test -x needs_schema
+        run: dart test
         if: always() && steps.install.outcome == 'success'
