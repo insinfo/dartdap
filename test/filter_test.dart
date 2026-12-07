@@ -1,5 +1,8 @@
+@Tags(['unit'])
+library;
+
 import 'package:test/test.dart';
-import 'package:dartdap/dartdap.dart';
+import 'package:dartdap_plus/dartdap_plus.dart';
 
 // TODO: We should also test the query parser as well.
 // One test for the Filter(), one to see if the Filter() created by the parser

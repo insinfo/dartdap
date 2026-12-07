@@ -17,7 +17,7 @@ import 'dart:math';
 
 import 'package:asn1lib/asn1lib.dart';
 import 'package:test/test.dart';
-import 'package:dartdap/dartdap.dart';
+import 'package:dartdap_plus/dartdap_plus.dart';
 import '../example/pool.dart';
 import 'setup.dart';
 

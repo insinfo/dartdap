@@ -1,4 +1,78 @@
-# An LDAP v3 Client Library for Dart
+# dartdap_plus
+
+> **Unofficial fork of [dartdap](https://github.com/wstrange/dartdap)**
+> (by Warren Strange and contributors), maintained for the Jubarte project.
+> It is based on dartdap 0.11.3 and adds extensible match filters and request
+> controls on every LDAP operation. All credit for the original library goes
+> to the dartdap authors (see [AUTHORS](AUTHORS) and [LICENSE](LICENSE)).
+> Source: https://github.com/insinfo/dartdap
+
+```yaml
+dependencies:
+  dartdap_plus: ^0.12.0
+```
+
+```dart
+import 'package:dartdap_plus/dartdap_plus.dart';
+```
+
+The legacy library `package:dartdap_plus/dartdap.dart` exports the same API,
+to ease migration from `package:dartdap/dartdap.dart`.
+
+## What this fork adds
+
+### Extensible match filter (RFC 4511 section 4.5.1)
+
+```dart
+static Filter Filter.extensible({String? matchingRule, String? attributeName,
+    required Object value, bool dnAttributes = false});
+```
+
+* `value` may be a `String` (UTF-8), `DN`, `ASN1OctetString` or `List<int>`;
+  it is sent as-is (not escaped).
+* At least one of `matchingRule` / `attributeName` is required.
+* `ExtensibleMatchFilter.LDAP_MATCHING_RULE_IN_CHAIN` (`1.2.840.113556.1.4.1941`),
+  `LDAP_MATCHING_RULE_BIT_AND`, `LDAP_MATCHING_RULE_BIT_OR`.
+* The string filter parser (`Ldap.query`, `parseQuery`) understands
+  `(member:1.2.840.113556.1.4.1941:=CN=John,OU=Users,DC=example,DC=com)`,
+  `(cn:dn:2.4.6.8.10:=value)` and `(:dn:2.4.6.8.10:=value)`.
+
+```dart
+// All groups a user belongs to, including nested groups (Active Directory)
+var sr = await ldap.search(baseDn,
+    Filter.extensible(
+        attributeName: 'member',
+        matchingRule: ExtensibleMatchFilter.LDAP_MATCHING_RULE_IN_CHAIN,
+        value: userDn.toString()),
+    ['cn']);
+```
+
+### Request controls on every operation
+
+`add`, `bind`, `compare`, `delete`, `modify` and `modifyDN` accept an optional
+`{List<Control> controls = const <Control>[]}` (in `Ldap`, `LdapConnection`
+and `LdapConnectionPool`), sent in the LDAPMessage `controls [0]` field, as
+`search` already did.
+
+* `Control.raw(String oid, {bool critical = false, List<int>? value})` /
+  `GenericControl(String oid, {bool isCritical = false, List<int>? value})`
+  for any control.
+* `PolicyHintsControl({bool enforce = true, bool isCritical = true})`:
+  Active Directory LDAP_SERVER_POLICY_HINTS (`1.2.840.113556.1.4.2239`,
+  value `SEQUENCE { INTEGER 1 }`). `PolicyHintsControl.deprecated()` uses the
+  pre-2012 R2 OID `1.2.840.113556.1.4.2066`. With it, an administrative
+  password reset (`replace` of `unicodePwd`) enforces password history and
+  minimum password age.
+
+```dart
+await ldap.modify(userDn, [
+  Modification.replace('unicodePwd', [utf16leQuotedPassword])
+], controls: [PolicyHintsControl()]);
+```
+
+---
+
+# An LDAP v3 Client Library for Dart (original dartdap documentation)
 
 The Lightweight Directory Access Protocol (LDAP) is a protocol for
 accessing directories.

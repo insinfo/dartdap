@@ -1,9 +1,14 @@
-name: dartdap
-version: 0.11.3+jubarte.1
+name: dartdap_plus
+version: 0.12.0
 description: >
-  LDAP v3 client library for Dart. Supports basic LDAP operations, add, delete, search, modify against
-  any LDAP v3 compliant server.
-homepage: https://github.com/wstrange/dartdap
+  Unofficial fork of dartdap, an LDAP v3 client for Dart: add, delete, search, modify, extensible
+  match filters and request controls (e.g. AD policy hints) on every operation.
+homepage: https://github.com/insinfo/dartdap
+repository: https://github.com/insinfo/dartdap
+issue_tracker: https://github.com/insinfo/dartdap/issues
+topics:
+  - ldap
+  - active-directory
 environment:
   sdk: '>=3.0.0 <4.0.0'
 

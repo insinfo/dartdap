@@ -1,7 +1,11 @@
-# Dartdap Change Log
-## 0.11.3+jubarte.1
+# Change Log
+## 0.12.0 (dartdap_plus)
 
-Fork of 0.11.3 (https://github.com/insinfo/dartdap, branch `jubarte-controles`).
+First release of `dartdap_plus`, an unofficial fork of dartdap 0.11.3
+(https://github.com/insinfo/dartdap).
+
+- Package renamed to `dartdap_plus`; import `package:dartdap_plus/dartdap_plus.dart`.
+  `package:dartdap_plus/dartdap.dart` exports the same API to ease migration.
 
 - Extensible match filters (RFC 4511 section 4.5.1, `MatchingRuleAssertion`):
   `Filter.extensible({String? matchingRule, String? attributeName, required Object value, bool dnAttributes = false})`

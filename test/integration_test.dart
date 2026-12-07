@@ -2,7 +2,7 @@
 //
 //----------------------------------------------------------------
 
-import 'package:dartdap/dartdap.dart';
+import 'package:dartdap_plus/dartdap_plus.dart';
 import 'package:test/test.dart';
 import 'setup.dart';
 

@@ -1,4 +1,7 @@
-import 'package:dartdap/dartdap.dart';
+@Tags(['unit'])
+library;
+
+import 'package:dartdap_plus/dartdap_plus.dart';
 import 'package:test/test.dart';
 
 void main() {

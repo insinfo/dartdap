@@ -1,7 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:asn1lib/asn1lib.dart';
-import 'package:dartdap/dartdap.dart';
+import 'package:dartdap_plus/dartdap_plus.dart';
 
 const commaChar = 0x2c;
 

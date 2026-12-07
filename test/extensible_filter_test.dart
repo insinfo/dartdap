@@ -10,7 +10,7 @@
 library;
 
 import 'package:asn1lib/asn1lib.dart';
-import 'package:dartdap/dartdap.dart';
+import 'package:dartdap_plus/dartdap_plus.dart';
 import 'package:test/test.dart';
 
 String hex(List<int> b) =>

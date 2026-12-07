@@ -4,7 +4,7 @@
 
 import 'dart:async';
 import 'package:test/test.dart';
-import 'package:dartdap/dartdap.dart';
+import 'package:dartdap_plus/dartdap_plus.dart';
 import 'setup.dart';
 
 void main() {

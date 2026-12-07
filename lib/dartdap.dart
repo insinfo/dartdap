@@ -1,5 +1,8 @@
 /// LDAP v3 client library.
 ///
+/// Kept for compatibility with code migrating from `package:dartdap`.
+/// Prefer `package:dartdap_plus/dartdap_plus.dart`.
+///
 /// Basic usage:
 ///
 /// 1. Create an LDAP connection ([LdapConnection]).

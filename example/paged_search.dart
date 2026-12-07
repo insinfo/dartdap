@@ -1,4 +1,4 @@
-import 'package:dartdap/dartdap.dart';
+import 'package:dartdap_plus/dartdap_plus.dart';
 import 'package:logging/logging.dart';
 
 /// An example of performing a paged search using the SimplePagedResults Control
