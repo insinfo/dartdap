@@ -32,7 +32,11 @@ abstract class Ldap {
   ///
   /// [LdapResultEntryAlreadyExistsException] thrown when the entry to add
   /// already exists.
-  Future<LdapResult> add(DN dn, Map<String, dynamic> attrs);
+  ///
+  /// An optional list of request [controls] can be provided. They are sent in
+  /// the `controls [0]` field of the LDAPMessage (RFC 4511 section 4.1.11).
+  Future<LdapResult> add(DN dn, Map<String, dynamic> attrs,
+      {List<Control> controls = const <Control>[]});
 
   //----------------------------------------------------------------
   /// Performs an LDAP BIND operation.
@@ -43,7 +47,13 @@ abstract class Ldap {
   /// operations.
   ///
   /// Returns a Future containing the result of the BIND operation.
-  Future<LdapResult> bind({DN? dn, String? password});
+  ///
+  /// An optional list of request [controls] can be provided. They are sent in
+  /// the `controls [0]` field of the LDAPMessage (RFC 4511 section 4.1.11).
+  Future<LdapResult> bind(
+      {DN? dn,
+      String? password,
+      List<Control> controls = const <Control>[]});
 
   //----------------------------------------------------------------
   /// Performs an LDAP compare operation.
@@ -53,7 +63,11 @@ abstract class Ldap {
   ///
   /// The completed [LdapResult] will have a value of [ResultCode.COMPARE_TRUE]
   /// or [ResultCode.COMPARE_FALSE].
-  Future<LdapResult> compare(DN dn, String attrName, String attrValue);
+  ///
+  /// An optional list of request [controls] can be provided. They are sent in
+  /// the `controls [0]` field of the LDAPMessage (RFC 4511 section 4.1.11).
+  Future<LdapResult> compare(DN dn, String attrName, String attrValue,
+      {List<Control> controls = const <Control>[]});
   //----------------------------------------------------------------
   /// Performs an LDAP delete operation.
   ///
@@ -63,7 +77,11 @@ abstract class Ldap {
   ///
   /// [LdapResultNoSuchObjectException] thrown when the entry to delete did
   /// not exist.
-  Future<LdapResult> delete(DN dn);
+  ///
+  /// An optional list of request [controls] can be provided. They are sent in
+  /// the `controls [0]` field of the LDAPMessage (RFC 4511 section 4.1.11).
+  Future<LdapResult> delete(DN dn,
+      {List<Control> controls = const <Control>[]});
 
   //----------------------------------------------------------------
   /// Performs an LDAP modify operation.
@@ -74,7 +92,18 @@ abstract class Ldap {
   ///
   /// [LdapResultObjectClassViolationException] thrown when the change would
   /// cause the entry to violate LDAP schema rules.
-  Future<LdapResult> modify(DN dn, List<Modification> mods);
+  ///
+  /// An optional list of request [controls] can be provided. They are sent in
+  /// the `controls [0]` field of the LDAPMessage (RFC 4511 section 4.1.11).
+  ///
+  /// Example (Active Directory administrative password reset that enforces
+  /// the password history / minimum age policy):
+  /// ```
+  /// await ldap.modify(userDn, [Modification.replace('unicodePwd', [pwdBytes])],
+  ///     controls: [PolicyHintsControl()]);
+  /// ```
+  Future<LdapResult> modify(DN dn, List<Modification> mods,
+      {List<Control> controls = const <Control>[]});
 
   //----------------------------------------------------------------
   /// Performs an LDAP modifyDN operation.
@@ -82,8 +111,13 @@ abstract class Ldap {
   /// Modify the LDAP entry identified by [dn] to a new relative [rdn].
   /// If [deleteOldRDN] is true delete the old entry.
   /// If [newSuperior] is not null, re-parent the entry.
+  ///
+  /// An optional list of request [controls] can be provided. They are sent in
+  /// the `controls [0]` field of the LDAPMessage (RFC 4511 section 4.1.11).
   Future<LdapResult> modifyDN(DN dn, DN rdn,
-      {bool deleteOldRDN = true, DN? newSuperior});
+      {bool deleteOldRDN = true,
+      DN? newSuperior,
+      List<Control> controls = const <Control>[]});
 
   //----------------------------------------------------------------
   /// Performs an LDAP search operation.

@@ -136,22 +136,27 @@ class LdapConnectionPool extends Ldap {
   }
 
   @override
-  Future<LdapResult> add(DN dn, Map<String, dynamic> attrs) {
+  Future<LdapResult> add(DN dn, Map<String, dynamic> attrs,
+      {List<Control> controls = const <Control>[]}) {
     return _ldapFunction((LdapConnection c) {
-      return c.add(dn, attrs);
+      return c.add(dn, attrs, controls: controls);
     });
   }
 
   @override
-  Future<LdapResult> bind({DN? dn, String? password}) async {
+  Future<LdapResult> bind(
+      {DN? dn,
+      String? password,
+      List<Control> controls = const <Control>[]}) async {
     var c = await getConnection(bind: false);
     try {
       LdapResult result;
       if (dn != null && password != null) {
         loggerPool.finest(() => 'bind($dn)');
-        result = await c.bind(dn: dn, password: password);
+        result =
+            await c.bind(dn: dn, password: password, controls: controls);
       } else {
-        result = await c.bind();
+        result = await c.bind(controls: controls);
       }
       loggerPool.finest(() => 'Bind result $result');
       return result;
@@ -183,32 +188,39 @@ class LdapConnectionPool extends Ldap {
   }
 
   @override
-  Future<LdapResult> compare(DN dn, String attrName, String attrValue) async {
+  Future<LdapResult> compare(DN dn, String attrName, String attrValue,
+      {List<Control> controls = const <Control>[]}) async {
     return _ldapFunction((LdapConnection c) {
-      return c.compare(dn, attrName, attrValue);
+      return c.compare(dn, attrName, attrValue, controls: controls);
     });
   }
 
   @override
-  Future<LdapResult> delete(DN dn) {
+  Future<LdapResult> delete(DN dn,
+      {List<Control> controls = const <Control>[]}) {
     return _ldapFunction((LdapConnection c) {
-      return c.delete(dn);
+      return c.delete(dn, controls: controls);
     });
   }
 
   @override
-  Future<LdapResult> modify(DN dn, List<Modification> mods) {
+  Future<LdapResult> modify(DN dn, List<Modification> mods,
+      {List<Control> controls = const <Control>[]}) {
     return _ldapFunction((LdapConnection c) {
-      return c.modify(dn, mods);
+      return c.modify(dn, mods, controls: controls);
     });
   }
 
   @override
   Future<LdapResult> modifyDN(DN dn, DN rdn,
-      {bool deleteOldRDN = true, DN? newSuperior}) {
+      {bool deleteOldRDN = true,
+      DN? newSuperior,
+      List<Control> controls = const <Control>[]}) {
     return _ldapFunction((LdapConnection c) {
       return c.modifyDN(dn, rdn,
-          deleteOldRDN: deleteOldRDN, newSuperior: newSuperior);
+          deleteOldRDN: deleteOldRDN,
+          newSuperior: newSuperior,
+          controls: controls);
     });
   }
 

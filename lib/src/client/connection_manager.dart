@@ -334,14 +334,18 @@ class ConnectionManager {
   /// This is used for processing all LDAP requests, except for
   /// LDAP search requests (which should use [processSearch]).
   ///
+  /// The optional [controls] are sent in the `controls [0]` field of the
+  /// LDAPMessage.
+  ///
   /// Throws a [LdapUsageException] if the connection is closed.
 
-  Future<LdapResult> process(RequestOp rop) {
+  Future<LdapResult> process(RequestOp rop,
+      {List<Control> controls = const <Control>[]}) {
     if (isClosed()) {
       throw LdapUsageException('not connected');
     }
 
-    var m = LDAPMessage(++_nextMessageId, rop);
+    var m = LDAPMessage(++_nextMessageId, rop, controls);
     var op = _FuturePendingOp(m);
     _queueOp(op);
     return op.completer.future;

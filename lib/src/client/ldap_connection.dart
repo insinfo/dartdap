@@ -105,6 +105,8 @@ class LdapConnection extends Ldap {
 
   // the last bind request made on this connection
   BindRequest? _lastBindRequest;
+  // the controls sent with the last bind request (replayed on reconnect)
+  List<Control> _lastBindControls = const <Control>[];
 
   //----------------------------------------------------------------
   // Hostname
@@ -238,6 +240,7 @@ class LdapConnection extends Ldap {
         _password = c._password,
         _isSSL = c._isSSL,
         _lastBindRequest = c._lastBindRequest,
+        _lastBindControls = c._lastBindControls,
         _badCertHandler = c._badCertHandler {
     _cmgr = ConnectionManager(this, tlsSecurityContext: _context);
   }
@@ -286,7 +289,7 @@ class LdapConnection extends Ldap {
     await close();
     await open();
     if (_lastBindRequest != null) {
-      await _doBind(_lastBindRequest!);
+      await _doBind(_lastBindRequest!, _lastBindControls);
     }
   }
 
@@ -321,21 +324,26 @@ class LdapConnection extends Ldap {
   // LDAP operation implementation
 
   @override
-  Future<LdapResult> bind({DN? dn, String? password}) async {
+  Future<LdapResult> bind(
+      {DN? dn,
+      String? password,
+      List<Control> controls = const <Control>[]}) async {
     loggerConnection.fine('bind: ${_bindDN.isEmpty ? 'anonymous' : _bindDN}');
 
     _bindDN = dn ?? _bindDN;
     _password = password ?? _password;
 
-    return _doBind(BindRequest(_bindDN, _password));
+    return _doBind(BindRequest(_bindDN, _password), controls);
   }
 
-  Future<LdapResult> _doBind(BindRequest bindRequest) async {
-    var r = await _cmgr.process(bindRequest);
+  Future<LdapResult> _doBind(BindRequest bindRequest,
+      [List<Control> controls = const <Control>[]]) async {
+    var r = await _cmgr.process(bindRequest, controls: controls);
     if (r.resultCode == ResultCode.OK) {
       loggerConnection.finer('bind: success');
       state = ConnectionState.bound;
       _lastBindRequest = bindRequest;
+      _lastBindControls = controls;
     }
     return r;
   }
@@ -349,33 +357,37 @@ class LdapConnection extends Ldap {
   }
 
   @override
-  Future<LdapResult> add(DN dn, Map<String, dynamic> attrs) async {
+  Future<LdapResult> add(DN dn, Map<String, dynamic> attrs,
+      {List<Control> controls = const <Control>[]}) async {
     loggerConnection.fine('add: $dn');
-    return await _cmgr.process(AddRequest(dn, Attribute.newAttributeMap(attrs)));
+    return await _cmgr.process(AddRequest(dn, Attribute.newAttributeMap(attrs)), controls: controls);
   }
 
   @override
-  Future<LdapResult> delete(DN dn) async {
+  Future<LdapResult> delete(DN dn, {List<Control> controls = const <Control>[]}) async {
     loggerConnection.fine('delete: $dn');
-    return await _cmgr.process(DeleteRequest(dn));
+    return await _cmgr.process(DeleteRequest(dn), controls: controls);
   }
 
   @override
-  Future<LdapResult> modify(DN dn, List<Modification> mods) async {
+  Future<LdapResult> modify(DN dn, List<Modification> mods,
+      {List<Control> controls = const <Control>[]}) async {
     loggerConnection.fine('modify');
-    return await _cmgr.process(ModifyRequest(dn, mods));
+    return await _cmgr.process(ModifyRequest(dn, mods), controls: controls);
   }
 
   @override
-  Future<LdapResult> modifyDN(DN dn, DN rdn, {bool deleteOldRDN = true, DN? newSuperior}) async {
+  Future<LdapResult> modifyDN(DN dn, DN rdn,
+      {bool deleteOldRDN = true, DN? newSuperior, List<Control> controls = const <Control>[]}) async {
     loggerConnection.fine('modifyDN');
-    return await _cmgr.process(ModDNRequest(dn, rdn, deleteOldRDN, newSuperior));
+    return await _cmgr.process(ModDNRequest(dn, rdn, deleteOldRDN, newSuperior), controls: controls);
   }
 
   @override
-  Future<LdapResult> compare(DN dn, String attrName, String attrValue) async {
+  Future<LdapResult> compare(DN dn, String attrName, String attrValue,
+      {List<Control> controls = const <Control>[]}) async {
     loggerConnection.fine('compare');
-    return await _cmgr.process(CompareRequest(dn, attrName, attrValue));
+    return await _cmgr.process(CompareRequest(dn, attrName, attrValue), controls: controls);
   }
 
   // Abandon the request specified by messageId

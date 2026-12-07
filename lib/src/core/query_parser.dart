@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:asn1lib/asn1lib.dart';
 import 'package:dartdap/dartdap.dart';
 import 'package:petitparser/petitparser.dart';
@@ -68,6 +70,58 @@ class QueryParserDefinition extends QueryGrammarDefinition {
 
   @override
   Parser<Filter> not() => super.not().map((each) => Filter.not(each[1]));
+
+  @override
+  Parser oid() => super.oid().flatten();
+
+  @override
+  Parser matchingrule() => super.matchingrule().map((each) => each[1]);
+
+  @override
+  Parser dnattrs() => super.dnattrs().map((each) => true);
+
+  @override
+  Parser<Filter> extensibleWithAttr() =>
+      super.extensibleWithAttr().map((each) => Filter.extensible(
+          attributeName: each[0] as String,
+          dnAttributes: each[1] == true,
+          matchingRule: each[2] as String?,
+          value: _unescapeValue(each[4] as String?)));
+
+  @override
+  Parser<Filter> extensibleWithoutAttr() =>
+      super.extensibleWithoutAttr().map((each) => Filter.extensible(
+          dnAttributes: each[0] == true,
+          matchingRule: each[1] as String,
+          value: _unescapeValue(each[3] as String?)));
+
+  // Decode the RFC 4515 `\XX` escapes of an assertion value into raw bytes.
+  // A backslash that is not followed by two hex digits is kept as-is
+  // (lenient), so DN values with DN-level escapes like `\,` still work.
+  static ASN1OctetString _unescapeValue(String? s) {
+    if (s == null || s.isEmpty) return ASN1OctetString(<int>[]);
+    // Work on the UTF-8 bytes: multi-byte UTF-8 sequences never contain
+    // ASCII bytes, so a 0x5C byte is always a real backslash.
+    var bytes = utf8.encode(s);
+    var out = <int>[];
+    for (var i = 0; i < bytes.length; ++i) {
+      if (bytes[i] == 0x5c &&
+          i + 2 < bytes.length &&
+          _isHex(bytes[i + 1]) &&
+          _isHex(bytes[i + 2])) {
+        out.add(int.parse(String.fromCharCodes(bytes, i + 1, i + 3), radix: 16));
+        i += 2;
+      } else {
+        out.add(bytes[i]);
+      }
+    }
+    return ASN1OctetString(out);
+  }
+
+  static bool _isHex(int c) =>
+      (c >= 0x30 && c <= 0x39) || // 0-9
+      (c >= 0x41 && c <= 0x46) || // A-F
+      (c >= 0x61 && c <= 0x66); // a-f
 
   // flatten the nested list - omitting the * token. See the substring() method
   List<String> _flatten(List each) {
@@ -155,7 +209,10 @@ class QueryGrammarDefinition extends GrammarDefinition {
   Parser filtercomp() => ref0(and) | ref0(or) | ref0(not) | ref0(item);
 
   // item       = simple / present / substring / extensible
-  Parser item() => ref0(substring) | ref0(simple) | ref0(present);
+  // The extensible rule is tried first: it always contains ':=' and the
+  // attr rule does not accept ':' so there is no overlap with the others.
+  Parser item() =>
+      ref0(extensible) | ref0(substring) | ref0(simple) | ref0(present);
   //       ref0(substring).starGreedy(STAR()) | ref0(simple) | ref0(present);
   //Parser item() => ref0(simple) | ref0(present) | ref0(substring) | ref0(extensible);
 
@@ -168,9 +225,38 @@ class QueryGrammarDefinition extends GrammarDefinition {
   //  present    = attr '=*'
   Parser present() => ref0(attr) & ref1(token, '=*');
 
-  // todo: implement extensible matching rule
   //  extensible = attr [':dn'] [':' matchingrule] ':=' value
   //  / [':dn'] ':' matchingrule ':=' value
+  // (RFC 4515 section 3; at least one of attr / matchingrule is required)
+  Parser extensible() =>
+      ref0(extensibleWithAttr) | ref0(extensibleWithoutAttr);
+
+  Parser extensibleWithAttr() =>
+      ref0(attr) &
+      ref0(dnattrs).optional() &
+      ref0(matchingrule).optional() &
+      ref0(EXTENSIBLE_EQUAL) &
+      ref0(extensibleValue);
+
+  Parser extensibleWithoutAttr() =>
+      ref0(dnattrs).optional() &
+      ref0(matchingrule) &
+      ref0(EXTENSIBLE_EQUAL) &
+      ref0(extensibleValue);
+
+  // dnattrs = ':' 'dn' (case insensitive). The lookahead for ':' keeps a
+  // matching rule descriptor that starts with 'dn' from being consumed.
+  Parser dnattrs() => char(':') & pattern('dD') & pattern('nN') & char(':').and();
+
+  //  matchingrule = ':' MatchingRuleId  (numericoid or descr)
+  Parser matchingrule() => char(':') & ref0(oid);
+
+  Parser oid() => pattern('a-zA-Z0-9.-').plus();
+
+  Parser EXTENSIBLE_EQUAL() => string(':=');
+
+  // An extensible assertion value may be empty.
+  Parser extensibleValue() => ref0(value).optional();
 
   //  subtstring match
   //  substring  = attr '=' [initial] any [final]
@@ -188,8 +274,6 @@ class QueryGrammarDefinition extends GrammarDefinition {
   //  attr       = AttributeDescription from Section 4.1.5 of [1]
   Parser attr() => pattern('a-zA-Z0-9.').plus();
 
-  // todo:
-  //  matchingrule = MatchingRuleId from Section 4.1.9 of [1]
 
   //  value      = AttributeValue from Section 4.1.6 of [1]
   // todo: This needs to allow the escape sequence, unicode characters, etc

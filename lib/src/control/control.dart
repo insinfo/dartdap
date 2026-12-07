@@ -3,11 +3,14 @@ import 'package:logging/logging.dart';
 import 'package:asn1lib/asn1lib.dart';
 import 'virtual_list_view.dart';
 import 'server_side_sort.dart';
+import 'generic_control.dart';
 
 export 'virtual_list_view.dart';
 export 'server_side_sort.dart';
 export 'sort_key.dart';
 export 'simple_paged_results.dart';
+export 'generic_control.dart';
+export 'policy_hints.dart';
 
 /// Logger for the control section of dartdap.
 
@@ -44,6 +47,12 @@ abstract class Control {
   }
 
   Control();
+
+  /// Creates a generic request control from its [oid], criticality and
+  /// optional raw [value] (the contents of the controlValue OCTET STRING).
+  /// See [GenericControl].
+  factory Control.raw(String oid, {bool critical = false, List<int>? value}) =>
+      GenericControl(oid, isCritical: critical, value: value);
 
   static List<Control> parseControls(ASN1Sequence obj) {
     clogger.finest('Create Controls from $obj');

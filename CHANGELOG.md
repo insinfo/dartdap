@@ -1,4 +1,25 @@
 # Dartdap Change Log
+## 0.11.3+jubarte.1
+
+Fork of 0.11.3 (https://github.com/insinfo/dartdap, branch `jubarte-controles`).
+
+- Extensible match filters (RFC 4511 section 4.5.1, `MatchingRuleAssertion`):
+  `Filter.extensible({String? matchingRule, String? attributeName, required Object value, bool dnAttributes = false})`
+  and the `ExtensibleMatchFilter` class. `dnAttributes` is only encoded when true.
+  Constants for the Active Directory matching rules `LDAP_MATCHING_RULE_IN_CHAIN`
+  (`1.2.840.113556.1.4.1941`), `LDAP_MATCHING_RULE_BIT_AND` and `LDAP_MATCHING_RULE_BIT_OR`.
+- The string filter parser (`parseQuery` / `Ldap.query`) accepts extensible filters,
+  e.g. `(member:1.2.840.113556.1.4.1941:=CN=x,DC=y)`, `(cn:dn:2.4.6.8.10:=valor)`,
+  `(:dn:2.4.6.8.10:=Dino)`. RFC 4515 `\XX` escapes in the extensible value are decoded.
+- Request controls on every operation: `add`, `bind`, `compare`, `delete`, `modify`
+  and `modifyDN` accept an optional `{List<Control> controls = const <Control>[]}`
+  (in `Ldap`, `LdapConnection` and `LdapConnectionPool`). Bind controls are replayed
+  on `reconnect()`. `ConnectionManager.process` takes an optional named `controls`.
+- `GenericControl` / `Control.raw(oid, {critical, value})` to send any control.
+- `PolicyHintsControl` (Active Directory LDAP_SERVER_POLICY_HINTS, `1.2.840.113556.1.4.2239`,
+  and `PolicyHintsControl.deprecated()` for `1.2.840.113556.1.4.2066`): with it, an
+  administrative `unicodePwd` replace enforces password history / minimum age.
+
 ## 0.11.3
 
 - Fix #73

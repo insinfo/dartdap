@@ -14,6 +14,7 @@ import 'ldap_exception.dart';
 /// * [approx] - matches if an attribute approximately has the value
 /// * [greaterOrEquals] - matches if the value is greater than or equal
 /// * [lessOrEquals] - matches if the entry has the attribute with a value that is less than or equal to the supplied value
+/// * [extensible] - extensible match (RFC 4511 section 4.5.1, MatchingRuleAssertion)
 ///
 /// Or it can be a compound filter that composes other filters created using
 /// these factory methods:
@@ -106,6 +107,39 @@ class Filter {
   static Filter approx(String attributeName, dynamic attrValue) =>
       Filter(TYPE_APPROXIMATE_MATCH, attributeName, attrValue);
 
+  /// Creates an extensible match [Filter] (RFC 4511 section 4.5.1,
+  /// `MatchingRuleAssertion`).
+  ///
+  /// At least one of [matchingRule] (a matching rule OID or descriptor) and
+  /// [attributeName] must be provided. The [value] is the raw assertion value
+  /// and may be a [String] (encoded as UTF-8), a [DN], an [ASN1OctetString]
+  /// or a `List<int>` of bytes. Unlike the string representation of a filter
+  /// (RFC 4515), the value must NOT be escaped: it is sent as-is.
+  ///
+  /// When [dnAttributes] is true the attributes of the entry's DN are also
+  /// considered by the server (`:dn` in the string representation).
+  ///
+  /// Example: Active Directory LDAP_MATCHING_RULE_IN_CHAIN, i.e. all the
+  /// groups a user belongs to, directly or through nested groups:
+  /// ```
+  /// Filter.extensible(
+  ///     attributeName: 'member',
+  ///     matchingRule: ExtensibleMatchFilter.LDAP_MATCHING_RULE_IN_CHAIN,
+  ///     value: 'CN=John,OU=Users,DC=example,DC=com');
+  /// ```
+  /// which is equivalent to
+  /// `(member:1.2.840.113556.1.4.1941:=CN=John,OU=Users,DC=example,DC=com)`.
+  static Filter extensible(
+          {String? matchingRule,
+          String? attributeName,
+          required Object value,
+          bool dnAttributes = false}) =>
+      ExtensibleMatchFilter(
+          matchingRule: matchingRule,
+          attributeName: attributeName,
+          value: value,
+          dnAttributes: dnAttributes);
+
   /// Operator version of the [and] filter factory method.
   Filter operator &(Filter other) => Filter.and([this, other]);
 
@@ -155,7 +189,10 @@ class Filter {
         return notObj;
 
       case Filter.TYPE_EXTENSIBLE_MATCH:
-        throw 'Not Done yet. Fix me!!';
+        // Only ExtensibleMatchFilter can carry the matching rule and the
+        // dnAttributes flag. It overrides toASN1().
+        throw LdapUsageException(
+            'Extensible match filters must be created with Filter.extensible()');
 
       default:
         throw LdapUsageException('Unexpected filter type = $filterType. This should never happen');
@@ -177,6 +214,101 @@ class Filter {
     }
     return ASN1OctetString(LdapUtil.escapeString(_assertionValue!));
   }
+}
+
+/// An extensible match filter (RFC 4511 section 4.5.1).
+///
+/// ```
+/// MatchingRuleAssertion ::= SEQUENCE {
+///      matchingRule    [1] MatchingRuleId OPTIONAL,
+///      type            [2] AttributeDescription OPTIONAL,
+///      matchValue      [3] AssertionValue,
+///      dnAttributes    [4] BOOLEAN DEFAULT FALSE }
+/// ```
+///
+/// The filter is encoded with the context tag `[9]` (0xA9). The
+/// `dnAttributes` element is only emitted when it is true (DER omits
+/// DEFAULT values), matching the UnboundID LDAP SDK and JNDI encoders.
+///
+/// Clients should normally use [Filter.extensible].
+class ExtensibleMatchFilter extends Filter {
+  /// Active Directory LDAP_MATCHING_RULE_IN_CHAIN (transitive / nested
+  /// membership evaluation), e.g. `(memberOf:1.2.840.113556.1.4.1941:=<group DN>)`.
+  static const LDAP_MATCHING_RULE_IN_CHAIN = '1.2.840.113556.1.4.1941';
+
+  /// Active Directory LDAP_MATCHING_RULE_BIT_AND.
+  static const LDAP_MATCHING_RULE_BIT_AND = '1.2.840.113556.1.4.803';
+
+  /// Active Directory LDAP_MATCHING_RULE_BIT_OR.
+  static const LDAP_MATCHING_RULE_BIT_OR = '1.2.840.113556.1.4.804';
+
+  final String? _matchingRule;
+  final bool _dnAttributes;
+  final Object _value;
+
+  /// The matching rule OID / descriptor, if any.
+  String? get matchingRule => _matchingRule;
+
+  /// True if the DN attributes of the entry should also be matched.
+  bool get dnAttributes => _dnAttributes;
+
+  ExtensibleMatchFilter(
+      {String? matchingRule,
+      String? attributeName,
+      required Object value,
+      bool dnAttributes = false})
+      : _matchingRule = matchingRule,
+        _dnAttributes = dnAttributes,
+        _value = value,
+        super(Filter.TYPE_EXTENSIBLE_MATCH, attributeName, value) {
+    if ((matchingRule == null || matchingRule.isEmpty) &&
+        (attributeName == null || attributeName.isEmpty)) {
+      throw LdapUsageException(
+          'Extensible match filter requires a matchingRule and/or an attributeName');
+    }
+    if (value is! String &&
+        value is! DN &&
+        value is! ASN1OctetString &&
+        value is! List<int>) {
+      throw LdapUsageException(
+          'Extensible match value must be a String, DN, ASN1OctetString or List<int>, '
+          'got ${value.runtimeType}');
+    }
+  }
+
+  /// The raw (unescaped) bytes of the assertion value.
+  List<int> get matchValueBytes {
+    final v = _value;
+    if (v is ASN1OctetString) return v.octets;
+    if (v is DN) return v.octetString.octets;
+    if (v is List<int>) return v;
+    return ASN1OctetString(v as String).octets;
+  }
+
+  @override
+  ASN1Object toASN1() {
+    var seq = ASN1Sequence(tag: filterType);
+    final rule = _matchingRule;
+    final attr = attributeName;
+    if (rule != null && rule.isNotEmpty) {
+      seq.add(ASN1OctetString(rule,
+          tag: Filter.EXTENSIBLE_TYPE_MATCHING_RULE_ID));
+    }
+    if (attr != null && attr.isNotEmpty) {
+      seq.add(ASN1OctetString(attr,
+          tag: Filter.EXTENSIBLE_TYPE_ATTRIBUTE_NAME));
+    }
+    seq.add(ASN1OctetString(matchValueBytes,
+        tag: Filter.EXTENSIBLE_TYPE_MATCH_VALUE));
+    if (_dnAttributes) {
+      seq.add(ASN1Boolean(true, tag: Filter.EXTENSIBLE_TYPE_DN_ATTRIBUTES));
+    }
+    return seq;
+  }
+
+  @override
+  String toString() => 'ExtensibleMatchFilter(attributeName=$attributeName, '
+      'matchingRule=$_matchingRule, dnAttributes=$_dnAttributes, value=$_value)';
 }
 
 /// A Substring filter
