@@ -6,6 +6,7 @@ import '../core/ldap_result.dart';
 import '../core/modification.dart';
 import '../core/query_parser.dart';
 import '../core/search_scope.dart';
+import 'directory_plugin.dart';
 import 'distinguished_name.dart';
 import 'filter_evaluator.dart';
 import 'ldap_entry.dart';
@@ -35,6 +36,10 @@ import 'server_exception.dart';
 ///   checked (see [SchemaChecker]) and the subschema subentry
 ///   ([subschemaSubentryDn], `cn=Subschema` by default) can be read.
 /// * Entries returned by [getEntry] and [search] are copies.
+/// * Extension points: [plugins] (hooks on every write),
+///   [addVirtualAttribute] (computed attributes), [addLinkedAttribute]
+///   (back links such as `memberOf`, kept consistent automatically) and
+///   [referentialIntegrityAttributes] (DN values updated on rename / delete).
 class InMemoryDirectory {
   /// The naming contexts (suffixes) held by this directory.
   final List<DistinguishedName> baseDns;
@@ -77,6 +82,28 @@ class InMemoryDirectory {
 
   // normalized DN -> entry, in insertion order
   final Map<String, LdapEntry> _entries = {};
+
+  // normalized DN -> number of children
+  final Map<String, int> _childCount = {};
+
+  /// Hooks called on every write (see [DirectoryPlugin]), in order.
+  final List<DirectoryPlugin> plugins = [];
+
+  final Map<String, VirtualAttribute> _virtualAttributes = {};
+
+  // linked attributes: forward (lower) -> back link name, back link (lower) -> forward (lower)
+  final Map<String, String> _forwardLinks = {};
+  final Map<String, String> _backLinks = {};
+
+  // forward attribute (lower) -> target normalized DN -> source normalized DNs
+  final Map<String, Map<String, Set<String>>> _reverse = {};
+
+  /// Lower case names of DN valued attributes whose values are kept
+  /// consistent: when an entry is renamed or moved the values pointing to
+  /// it (or to its subordinates) are rewritten, and when it is deleted they
+  /// are removed. The forward attributes of [addLinkedAttribute] are always
+  /// handled.
+  final Set<String> referentialIntegrityAttributes = {};
 
   late final FilterEvaluator evaluator = FilterEvaluator(this);
 
@@ -244,6 +271,185 @@ class InMemoryDirectory {
 
   final DateTime _created = DateTime.now();
 
+  // ------------------------------------------------------------ extensions
+
+  /// Registers a virtual attribute (replacing one with the same name).
+  void addVirtualAttribute(VirtualAttribute attribute) =>
+      _virtualAttributes[attribute.name.toLowerCase()] = attribute;
+
+  /// Removes the virtual attribute [name]. Returns true if it existed.
+  bool removeVirtualAttribute(String name) => _virtualAttributes.remove(name.toLowerCase()) != null;
+
+  /// The registered virtual attributes.
+  Iterable<VirtualAttribute> get virtualAttributes => _virtualAttributes.values;
+
+  /// Makes [backLink] the back link of the DN valued attribute [forward],
+  /// like `memberOf` for `member` in Active Directory: the back link of an
+  /// entry holds the DNs of the entries whose [forward] attribute points to
+  /// it. Back link values are computed (stored values are ignored), are
+  /// returned with `*` and can be used in filters (including
+  /// LDAP_MATCHING_RULE_IN_CHAIN). The [forward] values are kept consistent
+  /// when their targets are renamed or deleted.
+  void addLinkedAttribute(String forward, String backLink) {
+    var f = forward.toLowerCase();
+    var b = backLink.toLowerCase();
+    _forwardLinks[f] = backLink;
+    _backLinks[b] = f;
+    dnAttributes.addAll([f, b]);
+    _matchers.clear();
+    var index = _reverse[f] = {};
+    for (var e in _entries.values) {
+      _indexLink(index, f, e);
+    }
+  }
+
+  /// The linked attributes: forward name (lower case) -> back link name.
+  Map<String, String> get linkedAttributes => Map.unmodifiable(_forwardLinks);
+
+  /// The DNs of the entries whose [forward] attribute holds [dn] (an
+  /// indexed lookup for linked attributes, a scan otherwise).
+  List<String> referencingEntries(String forward, String dn) {
+    var f = forward.toLowerCase();
+    String key;
+    try {
+      key = DistinguishedName.normalize(dn);
+    } on InvalidDnException {
+      return const [];
+    }
+    var index = _reverse[f];
+    if (index != null) {
+      return (index[key] ?? const <String>{}).map((k) => _entries[k]?.dn).whereType<String>().toList();
+    }
+    return _entries.values
+        .where((e) => e.getStrings(f).any((v) => _normalizeDn(v) == key))
+        .map((e) => e.dn)
+        .toList();
+  }
+
+  static String? _normalizeDn(String v) {
+    try {
+      return DistinguishedName.normalize(v);
+    } on InvalidDnException {
+      return null;
+    }
+  }
+
+  void _indexLink(Map<String, Set<String>> index, String forward, LdapEntry e, {bool remove = false}) {
+    var a = e.get(forward);
+    if (a == null) return;
+    var source = e.parsedDn.normalized;
+    for (var v in a.values) {
+      var target = _normalizeDn(utf8.decode(v, allowMalformed: true));
+      if (target == null) continue;
+      if (remove) {
+        var set = index[target];
+        set?.remove(source);
+        if (set != null && set.isEmpty) index.remove(target);
+      } else {
+        index.putIfAbsent(target, () => <String>{}).add(source);
+      }
+    }
+  }
+
+  // stores [e] (replacing the entry with the same DN) and updates the indexes
+  void _put(LdapEntry e) {
+    var key = e.parsedDn.normalized;
+    var old = _entries[key];
+    if (old != null) {
+      _unindex(old);
+    } else {
+      var parent = e.parsedDn.parent;
+      if (parent != null && !parent.isEmpty) _childCount[parent.normalized] = (_childCount[parent.normalized] ?? 0) + 1;
+    }
+    _entries[key] = e;
+    _index(e);
+  }
+
+  void _drop(LdapEntry e) {
+    var key = e.parsedDn.normalized;
+    if (_entries.remove(key) == null) return;
+    _unindex(e);
+    var parent = e.parsedDn.parent;
+    if (parent != null && !parent.isEmpty) {
+      var n = (_childCount[parent.normalized] ?? 1) - 1;
+      if (n <= 0) {
+        _childCount.remove(parent.normalized);
+      } else {
+        _childCount[parent.normalized] = n;
+      }
+    }
+  }
+
+  void _index(LdapEntry e) {
+    _reverse.forEach((f, index) => _indexLink(index, f, e));
+  }
+
+  void _unindex(LdapEntry e) {
+    _reverse.forEach((f, index) => _indexLink(index, f, e, remove: true));
+  }
+
+  /// Number of direct subordinates of [dn].
+  int childCount(String dn) {
+    var key = _normalizeDn(dn);
+    return key == null ? 0 : _childCount[key] ?? 0;
+  }
+
+  Set<String> get _integrityAttributes => {...referentialIntegrityAttributes, ..._forwardLinks.keys};
+
+  // Rewrites (rename) or removes (delete) the DN values pointing to the
+  // entries of [moved] (old normalized DN -> new DN string, or null when
+  // deleted).
+  void _updateReferences(Map<String, String?> moved) {
+    var attrs = _integrityAttributes;
+    if (attrs.isEmpty || moved.isEmpty) return;
+    var sources = <String>{};
+    for (var a in attrs) {
+      var index = _reverse[a];
+      if (index != null) {
+        for (var k in moved.keys) {
+          sources.addAll(index[k] ?? const <String>{});
+        }
+      } else {
+        for (var e in _entries.values) {
+          if (e.hasAttribute(a)) sources.add(e.parsedDn.normalized);
+        }
+      }
+    }
+    for (var key in sources) {
+      var e = _entries[key];
+      if (e == null) continue;
+      LdapEntry? copy;
+      for (var a in attrs) {
+        var attr = e.get(a);
+        if (attr == null) continue;
+        var values = <Uint8List>[];
+        var changed = false;
+        for (var v in attr.values) {
+          var target = _normalizeDn(utf8.decode(v, allowMalformed: true));
+          if (target != null && moved.containsKey(target)) {
+            changed = true;
+            var to = moved[target];
+            if (to != null) values.add(utf8.encode(to));
+          } else {
+            values.add(v);
+          }
+        }
+        if (!changed) continue;
+        copy ??= e.copy();
+        if (values.isEmpty) {
+          copy.removeAttribute(a);
+        } else {
+          copy.setAttribute(attr.name, values);
+        }
+      }
+      if (copy == null) continue;
+      for (var p in plugins) {
+        p.prepareModify(this, e, copy);
+      }
+      _put(copy);
+    }
+  }
+
   /// Number of entries.
   int get entryCount => _entries.length;
 
@@ -251,7 +457,13 @@ class InMemoryDirectory {
   List<LdapEntry> get entries => _entries.values.map((e) => e.copy()).toList();
 
   /// Removes all entries.
-  void clear() => _entries.clear();
+  void clear() {
+    _entries.clear();
+    _childCount.clear();
+    for (var index in _reverse.values) {
+      index.clear();
+    }
+  }
 
   static DistinguishedName _parse(String dn) {
     try {
@@ -326,27 +538,43 @@ class InMemoryDirectory {
     for (var ava in dn.rdn.components) {
       if (!_hasValue(e, ava.type, utf8.encode(ava.value))) e.addValues(ava.type, [ava.value]);
     }
+    for (var p in plugins) {
+      p.prepareAdd(this, e);
+    }
     checkSchema(e);
     if (generateOperationalAttributes) {
       var now = generalizedTime();
       if (!e.hasAttribute('createTimestamp')) e.setAttribute('createTimestamp', now);
       if (!e.hasAttribute('modifyTimestamp')) e.setAttribute('modifyTimestamp', now);
     }
-    _entries[dn.normalized] = e;
+    _put(e);
   }
 
   /// Deletes [dn]. With [subtree] false (default) the entry must be a leaf.
   void delete(String dn, {bool subtree = false}) {
     var e = _require(dn);
     var parsed = e.parsedDn;
-    var children = _entries.values.where((c) => c.parsedDn.isDescendantOf(parsed, strict: true)).toList();
-    if (children.isNotEmpty && !subtree) {
+    if (!subtree && (_childCount[parsed.normalized] ?? 0) > 0) {
       throw LdapServerException(ResultCode.NOT_ALLOWED_ON_NONLEAF, 'Entry $dn has children');
     }
-    for (var c in children) {
-      _entries.remove(c.parsedDn.normalized);
+    var children = subtree
+        ? _entries.values.where((c) => c.parsedDn.isDescendantOf(parsed, strict: true)).toList()
+        : <LdapEntry>[];
+    for (var p in plugins) {
+      p.prepareDelete(this, e, children);
     }
-    _entries.remove(parsed.normalized);
+    // deepest first
+    children.sort((a, b) => b.parsedDn.rdns.length - a.parsedDn.rdns.length);
+    var removed = <LdapEntry>[...children, e];
+    for (var c in removed) {
+      _drop(c);
+    }
+    _updateReferences({for (var c in removed) c.parsedDn.normalized: null});
+    for (var c in removed) {
+      for (var p in plugins) {
+        p.entryDeleted(this, c);
+      }
+    }
   }
 
   bool _hasValue(LdapEntry e, String attribute, List<int> value) =>
@@ -354,7 +582,11 @@ class InMemoryDirectory {
 
   /// Applies [modifications] atomically. Modification values may be
   /// [String], `List<int>` or [ASN1OctetString].
-  void modify(String dn, List<Modification> modifications) {
+  ///
+  /// With [permissive] (the permissive modify control), adding a value that
+  /// already exists and deleting a value or attribute that does not exist
+  /// are not errors.
+  void modify(String dn, List<Modification> modifications, {bool permissive = false}) {
     var stored = _require(dn);
     var e = stored.copy();
     for (var m in modifications) {
@@ -367,6 +599,7 @@ class InMemoryDirectory {
           }
           for (var v in values) {
             if (_hasValue(e, name, v)) {
+              if (permissive) continue;
               throw LdapServerException(ResultCode.ATTRIBUTE_OR_VALUE_EXISTS, '$name already has the value');
             }
             e.addValues(name, [v]);
@@ -375,6 +608,7 @@ class InMemoryDirectory {
         case Modification.DELETE:
           var a = e.get(name);
           if (a == null) {
+            if (permissive) break;
             throw LdapServerException(ResultCode.NO_SUCH_ATTRIBUTE, 'Entry has no attribute $name');
           }
           if (values.isEmpty) {
@@ -383,6 +617,7 @@ class InMemoryDirectory {
             for (var v in values) {
               var idx = a.values.indexWhere((x) => evaluator.valuesEqual(name, x, v));
               if (idx < 0) {
+                if (permissive) continue;
                 throw LdapServerException(ResultCode.NO_SUCH_ATTRIBUTE, '$name does not have the value');
               }
               a.values.removeAt(idx);
@@ -429,9 +664,12 @@ class InMemoryDirectory {
         throw LdapServerException(ResultCode.NOT_ALLOWED_ON_RDN, 'Can not remove the RDN value of ${ava.type}');
       }
     }
+    for (var p in plugins) {
+      p.prepareModify(this, stored, e);
+    }
     checkSchema(e, before: stored);
     if (generateOperationalAttributes) e.setAttribute('modifyTimestamp', generalizedTime());
-    _entries[stored.parsedDn.normalized] = e;
+    _put(e);
   }
 
   /// Renames / moves [dn] (and its subtree). Returns the new DN.
@@ -483,20 +721,29 @@ class InMemoryDirectory {
     for (var ava in rdn.components) {
       if (!_hasValue(moved, ava.type, utf8.encode(ava.value))) moved.addValues(ava.type, [ava.value]);
     }
+    for (var p in plugins) {
+      p.prepareModifyDn(this, e, moved);
+    }
     checkSchema(moved, before: e);
     if (generateOperationalAttributes) moved.setAttribute('modifyTimestamp', generalizedTime());
 
-    // re-key the subtree
-    var subtree = _entries.values.where((c) => c.parsedDn.isDescendantOf(oldDn, strict: true)).toList();
-    _entries.remove(oldDn.normalized);
-    _entries[moved.parsedDn.normalized] = moved;
+    // re-key the subtree, parents first
+    var subtree = _entries.values.where((c) => c.parsedDn.isDescendantOf(oldDn, strict: true)).toList()
+      ..sort((a, b) => a.parsedDn.rdns.length - b.parsedDn.rdns.length);
+    var renamed = <String, String?>{oldDn.normalized: newDnString};
+    for (var c in [e, ...subtree]) {
+      _drop(c);
+    }
+    _put(moved);
     for (var c in subtree) {
-      _entries.remove(c.parsedDn.normalized);
       var depth = c.parsedDn.rdns.length - oldDn.rdns.length;
       var head = c.parsedDn.rdns.sublist(0, depth).join(',');
-      c.dn = '$head,$newDnString';
-      _entries[c.parsedDn.normalized] = c;
+      var old = c.parsedDn.normalized;
+      var copy = c.copy()..dn = '$head,$newDnString';
+      renamed[old] = copy.dn;
+      _put(copy);
     }
+    _updateReferences(renamed);
     return newDnString;
   }
 
@@ -524,6 +771,9 @@ class InMemoryDirectory {
 
   /// Values used for matching: stored values plus virtual attributes.
   List<Uint8List> attributeValuesForMatching(LdapEntry entry, String attribute) {
+    var lower = _baseName(attribute).toLowerCase();
+    var computed = _computedValues(entry, lower);
+    if (computed != null) return computed;
     var a = entry.get(attribute);
     if (a != null) return a.values;
     if (generateOperationalAttributes) {
@@ -533,13 +783,28 @@ class InMemoryDirectory {
     return const [];
   }
 
+  // values of a back link or a registered virtual attribute, or null
+  List<Uint8List>? _computedValues(LdapEntry entry, String lower) {
+    var forward = _backLinks[lower];
+    if (forward != null) {
+      var sources = _reverse[forward]?[entry.parsedDn.normalized];
+      return [
+        for (var k in sources ?? const <String>{})
+          if (_entries[k] != null) utf8.encode(_entries[k]!.dn)
+      ];
+    }
+    var v = _virtualAttributes[lower];
+    if (v == null) return null;
+    var values = v.valuesOf(this, entry);
+    return values == null || values.isEmpty ? null : values;
+  }
+
   String? _virtual(LdapEntry entry, String lowerName) {
     switch (lowerName) {
       case 'entrydn':
         return entry.dn;
       case 'hassubordinates':
-        var dn = entry.parsedDn;
-        return _entries.values.any((c) => c.parsedDn.isChildOf(dn)) ? 'TRUE' : 'FALSE';
+        return (_childCount[entry.parsedDn.normalized] ?? 0) > 0 ? 'TRUE' : 'FALSE';
       case 'subschemasubentry':
         return _schema == null ? null : subschemaSubentryDn;
     }
@@ -632,10 +897,26 @@ class InMemoryDirectory {
     var out = LdapEntry(entry.dn);
     for (var a in entry.attributes) {
       var lower = a.name.toLowerCase();
+      if (_backLinks.containsKey(lower)) continue; // computed below
       var operational = !operationalAsUser && isOperationalAttribute(lower);
       var wanted = names.contains(lower) || (operational ? allOperational : all || allOperational && operationalAsUser);
       if (!wanted) continue;
       out.putAttribute(a.copy());
+    }
+    if (entry.dn.isNotEmpty) {
+      for (var f in _forwardLinks.entries) {
+        var lower = f.value.toLowerCase();
+        if (!names.contains(lower) && !all && !allOperational) continue;
+        var values = _computedValues(entry, lower);
+        if (values != null && values.isNotEmpty) out.setAttribute(f.value, values);
+      }
+      for (var v in _virtualAttributes.values) {
+        var lower = v.name.toLowerCase();
+        var wanted = names.contains(lower) || (v.returnedByDefault ? all : allOperational);
+        if (!wanted) continue;
+        var values = v.valuesOf(this, entry);
+        if (values != null && values.isNotEmpty) out.setAttribute(v.name, values);
+      }
     }
     if (generateOperationalAttributes) {
       for (var v in const ['entryDN', 'hasSubordinates', 'subschemaSubentry']) {

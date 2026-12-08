@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:asn1lib/asn1lib.dart';
 import 'package:collection/collection.dart';
 
@@ -26,7 +28,9 @@ class Attribute {
   ///
   /// If the [initialValues] is an [Iterable] each of its values are made the
   /// values of the attribute. Otherwise, it is made the single value in
-  /// the attribute.
+  /// the attribute. Strings become octet strings; a [Uint8List] is a single
+  /// binary value, and byte lists ([List] of [int]) inside an [Iterable] are
+  /// binary values too (for example `objectSid` or `unicodePwd`).
 
   Attribute(String name, dynamic initialValues) : _name = name {
     if (initialValues == null) {
@@ -35,10 +39,15 @@ class Attribute {
     if (initialValues is String) {
       // convert the string to an OctetString
       addStringValue(initialValues);
+    } else if (initialValues is Uint8List) {
+      // a single binary value
+      _values.add(ASN1OctetString(initialValues));
     } else if (initialValues is Iterable) {
       for (var v in initialValues) {
         if (v is String) {
           addStringValue(v);
+        } else if (v is List<int>) {
+          _values.add(ASN1OctetString(v));
         } else {
           _values.add(v);
         }

@@ -1,4 +1,61 @@
 # Change Log
+## 0.15.0
+
+- Active Directory emulator, `package:dartdap_plus/active_directory.dart`
+  (`ActiveDirectoryEmulator`, `ActiveDirectoryInterceptor`):
+  - seeded domain (domain object with the password policy, `CN=Users`, `CN=Computers`, `CN=Builtin`,
+    `OU=Domain Controllers`, `CN=System`, ..., Administrator / Guest / krbtgt, the default groups with
+    their well known SIDs and memberships, configuration and schema partitions);
+  - generated `objectGUID`, `objectSid`, `objectCategory`, object class chain, `instanceType`,
+    `whenCreated` / `whenChanged`, `uSNCreated` / `uSNChanged`, account defaults and
+    `sAMAccountType`; virtual `distinguishedName`, `name`, `canonicalName`, `createTimeStamp`,
+    `primaryGroupToken`, `msDS-User-Account-Control-Computed`, ...;
+  - bind by DN, UPN, `DOMAIN\login` and `<SID=...>`, with the AD bind errors (`data` 52e, 525,
+    530, 531, 532, 533, 701, 773, 775), lockout (`badPwdCount`, `lockoutTime`) and logon statistics;
+  - `unicodePwd` over TLS only, administrative reset vs user change, password policy (length,
+    complexity, history, minimum / maximum age) stored in the domain object, policy hints control;
+  - `memberOf` / `directReports` back links, `tokenGroups`, membership errors, unique
+    `sAMAccountName` / `userPrincipalName`, length and character limits;
+  - `objectCategory` short names, string SIDs and `anr` in filters, `<GUID=...>` / `<SID=...>` /
+    `<WKGUID=...>` DNs, range retrieval, MaxPageSize, AD root DSE;
+  - simple access control (administrators, self-writable personal attributes) and AD formatted
+    error messages (`AdErrors`);
+  - helpers `Sid`, `FileTime`, `AdGuid`, `AdPassword` (`unicodePwd`, NT hash),
+    `UserAccountControl`, `GroupType`, `SamAccountType`, `BindData`, `WellKnownRid`,
+    `ActiveDirectoryPasswordPolicy`.
+- In-memory server, protocol:
+  - StartTLS (`startTlsContext`, can be changed at run time), Password Modify (RFC 3062) and
+    `supportedExtensions`; "Who am I?" as before;
+  - SASL EXTERNAL binds with TLS client certificates (`requestClientCertificate`,
+    `certificateMapper`, `defaultCertificateMapper`); `LdapClientContext.isSecure` becomes true
+    after StartTLS, with `startedTls` and `peerCertificate`;
+  - controls: server side sort (RFC 2891, also with paging), tree delete, permissive modify,
+    ManageDsaIT (accepted, no referral objects);
+  - search time limit (`timeLimit`, `maxTimeLimit`) with timeLimitExceeded;
+  - root DSE: `supportedFeatures`, `supportedSASLMechanisms`, `vendorVersion`;
+  - `LdapOperation.startTime`.
+- `SelfSignedCertificate.generate(subject:)` for client certificates (SASL EXTERNAL),
+  `trustedBy(context)`; generated certificates have the clientAuth extended key usage and
+  keyCertSign, so they can be their own trust anchor.
+- In-memory server: `DirectoryPlugin` hooks on every write, `VirtualAttribute`s, linked attributes
+  (`addLinkedAttribute`, computed back links usable in filters) and referential integrity on rename
+  and delete; `modify(..., permissive:)`; faster `hasSubordinates`.
+- `Schema.activeDirectory()`: DIT content rules include the auxiliary classes of auxiliary classes
+  (e.g. `samDomainBase`); `objectClass` is no longer NO-USER-MODIFICATION.
+- Client:
+  - `LdapConnection.startTls()`, `isSecure`, `whoAmI()`, `passwordModify(...)`,
+    `bindSaslExternal(...)` and `extendedOperation(...)` (`LdapExtendedResult`; protocol classes
+    `ExtendedRequest`, `SaslBindRequest`); `reconnect()` repeats StartTLS;
+  - the `context` parameter of `LdapConnection` is used (it was ignored);
+  - `ExtendedResponse` reads the response name and value correctly (`responseValue`);
+    `ServerSideSortResponseControl` reads the result attribute;
+  - pending requests fail with `LdapSocketException` when the server closes the connection
+    (instead of never completing);
+  - `DN.raw(name)` sends a name without parsing or escaping (UPN or `DOMAIN\login` binds, escaped
+    DNs); attribute maps accept `Uint8List` (and byte lists inside lists) as binary values.
+- Out of scope (documented): NTLM, Kerberos / GSSAPI and other SASL mechanisms, referrals,
+  replication, tombstones / show deleted, persistent search.
+
 ## 0.14.0
 
 - LDAP schema (RFC 4512) for the in-memory server, in `package:dartdap_plus/server.dart`:

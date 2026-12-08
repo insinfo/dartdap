@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'control.dart';
 import 'package:asn1lib/asn1lib.dart';
 
@@ -67,8 +69,9 @@ class ServerSideSortResponseControl extends Control {
     var seq = super.octetString2Sequence(s);
     var s2 = seq.elements.first as ASN1Sequence;
     sortResult = (s2.elements[0] as ASN1Integer).intValue;
-    if (seq.elements.length == 2) {
-      attributeDescription = (seq.elements[1] as ASN1OctetString).stringValue;
+    // attributeType [0] AttributeDescription OPTIONAL
+    if (s2.elements.length > 1) {
+      attributeDescription = utf8.decode(s2.elements[1].valueBytes(), allowMalformed: true);
     }
   }
 

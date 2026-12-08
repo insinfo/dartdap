@@ -27,6 +27,9 @@ abstract class _PendingOp {
   // Process an LDAP result. Return true if this operation is now complete
   bool processResult(ResponseOp op);
 
+  // The connection closed before the response arrived.
+  void abort(Object error);
+
   void done() {
     var ms = _stopwatch.elapsedMilliseconds;
     loggerSendLdap.fine('LDAP request serviced: $message ($ms ms)');
@@ -82,6 +85,13 @@ class _StreamPendingOp extends _PendingOp {
     }
     return true; // op complete
   }
+
+  @override
+  void abort(Object error) {
+    if (_controller.isClosed) return;
+    _controller.addError(error);
+    _controller.close();
+  }
 }
 
 //================================================================
@@ -109,6 +119,39 @@ class _FuturePendingOp extends _PendingOp {
 
     done();
     return true;
+  }
+
+  @override
+  void abort(Object error) {
+    if (!completer.isCompleted) completer.completeError(error);
+  }
+}
+
+//================================================================
+
+// A pending extended operation: completes with the result, response name
+// and value.
+class _ExtendedPendingOp extends _PendingOp {
+  final completer = Completer<LdapExtendedResult>();
+
+  _ExtendedPendingOp(super.m);
+
+  @override
+  bool processResult(ResponseOp op) {
+    var r = op.ldapResult;
+    if (r.resultCode == ResultCode.OK) {
+      var ext = op is ExtendedResponse ? op : null;
+      completer.complete(LdapExtendedResult(r, ext?.responseName, ext?.responseValue));
+    } else {
+      completer.completeError(r.exceptionFromResultCode());
+    }
+    done();
+    return true;
+  }
+
+  @override
+  void abort(Object error) {
+    if (!completer.isCompleted) completer.completeError(error);
   }
 }
 
@@ -140,7 +183,12 @@ class ConnectionManager {
   //
   bool _bindPending = false; // true if a BIND is pending
   late Socket _socket;
+  StreamSubscription<LDAPMessage>? _subscription;
   bool _isClosed = true;
+  bool _isTls = false;
+
+  /// True if the connection is encrypted (LDAPS or after StartTLS).
+  bool get isSecure => _isTls;
 
   //----------------------------------------------------------------
   /// Indicates if the connection is closed.
@@ -150,7 +198,9 @@ class ConnectionManager {
 
   int _nextMessageId = 1; // message counter for this connection
 
-  final SecurityContext? _context;
+  /// The TLS security context (client certificate, trusted roots) used for
+  /// LDAPS and StartTLS.
+  SecurityContext? securityContext;
 
   final LdapConnection _connection;
 
@@ -163,7 +213,7 @@ class ConnectionManager {
   ///
 
   ConnectionManager(this._connection, {SecurityContext? tlsSecurityContext})
-      : _context = tlsSecurityContext;
+      : securityContext = tlsSecurityContext;
 
   //================================================================
   // Connecting
@@ -200,16 +250,13 @@ class ConnectionManager {
         _socket = await (_connection.isSSL
             ? SecureSocket.connect(_connection.host, _connection.port,
                 onBadCertificate: _connection.badCertHandler,
-                context: _context,
+                context: securityContext,
                 timeout: _connectionTimeout)
             : Socket.connect(_connection.host, _connection.port,
                 timeout: _connectionTimeout));
 
-        _socket.transform(createLdapTransformer()).listen(
-            (m) => _handleLDAPMessage(m),
-            onError: _ldapListenerOnError,
-            onDone: _ldapListenerOnDone);
-
+        _listen();
+        _isTls = _connection.isSSL;
         _isClosed = false;
       }
 
@@ -229,6 +276,44 @@ class ConnectionManager {
       loggerConnection.severe('Exception on connect', e);
       rethrow;
     }
+  }
+
+  void _listen() {
+    _subscription = _socket.transform(createLdapTransformer()).listen(
+        (m) => _handleLDAPMessage(m),
+        onError: _ldapListenerOnError,
+        onDone: _ldapListenerOnDone);
+  }
+
+  /// Starts TLS on the open plain connection, after a successful StartTLS
+  /// extended operation (see [LdapConnection.startTls]). Uses the security
+  /// context and the bad certificate handler of the connection.
+  Future<void> upgradeToTls() async {
+    if (_isClosed) throw LdapUsageException('not connected');
+    if (_isTls) throw LdapUsageException('TLS is already in use');
+    if (_pendingResponseMessages.isNotEmpty || _outgoingMessageQueue.isNotEmpty) {
+      throw LdapUsageException('StartTLS with outstanding operations');
+    }
+    var old = _subscription;
+    _subscription = null;
+    var secure = await SecureSocket.secure(_socket,
+        host: _connection.host, context: securityContext, onBadCertificate: _connection.badCertHandler);
+    await old?.cancel();
+    _socket = secure;
+    _isTls = true;
+    _listen();
+  }
+
+  //----------------------------------------------------------------
+  /// Process an extended operation (RFC 4511 4.12).
+  Future<LdapExtendedResult> processExtended(ExtendedRequest rop, {List<Control> controls = const <Control>[]}) {
+    if (isClosed()) {
+      throw LdapUsageException('not connected');
+    }
+    var m = LDAPMessage(++_nextMessageId, rop, controls);
+    var op = _ExtendedPendingOp(m);
+    _queueOp(op);
+    return op.completer.future;
   }
 
   //----------------------------------------------------------------
@@ -304,6 +389,14 @@ class ConnectionManager {
 
   void _ldapListenerOnDone() async {
     loggerConnection.fine('socket stream closed');
+    // operations waiting for a response fail instead of waiting forever
+    var pending = [..._pendingResponseMessages.values, ..._outgoingMessageQueue];
+    _pendingResponseMessages.clear();
+    _outgoingMessageQueue.clear();
+    _bindPending = false;
+    for (var op in pending) {
+      op.abort(LdapSocketException(const SocketException('Connection closed by the server')));
+    }
     _connection.state = ConnectionState.error;
     await close();
     _connection.state = ConnectionState.closed;
@@ -429,6 +522,7 @@ class ConnectionManager {
     }
     _socket.destroy();
     _isClosed = true;
+    _isTls = false;
   }
 
   //----------------------------------------------------------------

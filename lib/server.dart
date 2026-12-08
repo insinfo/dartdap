@@ -9,13 +9,14 @@ library;
 
 export 'dartdap_plus.dart';
 export 'src/server/ber.dart';
+export 'src/server/directory_plugin.dart';
 export 'src/server/distinguished_name.dart';
 export 'src/server/filter_evaluator.dart';
 export 'src/server/in_memory_directory.dart';
 export 'src/server/ldap_entry.dart';
 export 'src/server/ldap_server.dart';
 export 'src/server/ldif.dart';
-export 'src/server/operations.dart' hide setContextBindDn;
+export 'src/server/operations.dart' hide setContextBindDn, setContextSecure;
 export 'src/server/schema/ad_schema.dart' show AdAttributeSchema, AdClassSchema, ActiveDirectorySchemaInfo;
 export 'src/server/schema/matching.dart';
 export 'src/server/schema/schema.dart';

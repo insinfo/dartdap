@@ -12,6 +12,8 @@ import 'package:pointycastle/key_generators/rsa_key_generator.dart';
 import 'package:pointycastle/random/fortuna_random.dart';
 import 'package:pointycastle/signers/rsa_signer.dart';
 
+import 'distinguished_name.dart';
+
 /// A self-signed X.509 certificate and its RSA private key, generated in
 /// pure Dart (no openssl / keytool / Java), for test LDAPS servers.
 ///
@@ -22,9 +24,13 @@ import 'package:pointycastle/signers/rsa_signer.dart';
 ///
 /// The certificate is X.509 v3, signed with SHA256withRSA, with the
 /// subjectAltName (DNS names and IP addresses), keyUsage
-/// (digitalSignature, keyEncipherment) and extendedKeyUsage (serverAuth)
-/// extensions. Clients must be told to accept it (e.g. trust [certificatePem]
-/// or use a bad certificate handler).
+/// (digitalSignature, keyEncipherment, keyCertSign) and extendedKeyUsage (serverAuth,
+/// clientAuth) extensions. Clients must be told to accept it (e.g. trust
+/// [certificatePem] or use a bad certificate handler).
+///
+/// It can also be a TLS client certificate (SASL EXTERNAL): give the
+/// [subject] DN, use [securityContext] on the client and trust the
+/// certificate on the server ([trustedBy]).
 class SelfSignedCertificate {
   /// The certificate, DER encoded.
   final Uint8List certificateDer;
@@ -43,9 +49,13 @@ class SelfSignedCertificate {
   ///
   /// [keySize] is the RSA modulus size (2048 by default; generation takes
   /// about a second, more on slow machines). The certificate is valid from
-  /// one day before now for [validity].
+  /// one day before now for [validity]. The subject is `CN=<commonName>`
+  /// (with `O=<organization>`), or [subject], an RFC 4514 DN such as
+  /// `CN=Ana,OU=People,DC=example,DC=com` (attribute types CN, OU, O, L,
+  /// ST, C, DC, UID, E / emailAddress or dotted OIDs).
   factory SelfSignedCertificate.generate({
     String commonName = 'localhost',
+    String? subject,
     String? organization,
     List<String> dnsNames = const ['localhost'],
     List<String> ipAddresses = const ['127.0.0.1', '::1'],
@@ -70,8 +80,19 @@ class SelfSignedCertificate {
       ..add(ASN1Null());
 
     var name = ASN1Sequence();
-    if (organization != null) name.add(_rdn('2.5.4.10', organization));
-    name.add(_rdn('2.5.4.3', commonName));
+    if (subject != null) {
+      // the RDNSequence starts with the most significant RDN
+      for (var rdn in DistinguishedName.parse(subject).rdns.reversed) {
+        var set = ASN1Set();
+        for (var ava in rdn.components) {
+          set.add(_rdn(_attributeOid(ava.type), ava.value).elements.single);
+        }
+        name.add(set);
+      }
+    } else {
+      if (organization != null) name.add(_rdn('2.5.4.10', organization));
+      name.add(_rdn('2.5.4.3', commonName));
+    }
 
     var now = DateTime.now().toUtc();
     var validityElement = ASN1Sequence()
@@ -97,9 +118,13 @@ class SelfSignedCertificate {
     }
     var extensions = ASN1Sequence();
     if (san.elements.isNotEmpty) extensions.add(_extension('2.5.29.17', false, san.encodedBytes));
-    // keyUsage: digitalSignature (bit 0) + keyEncipherment (bit 2) -> 0xA0, 5 unused bits
-    extensions.add(_extension('2.5.29.15', true, ASN1BitString([0xA0], unusedbits: 5).encodedBytes));
-    var eku = ASN1Sequence()..add(ASN1ObjectIdentifier.fromComponentString('1.3.6.1.5.5.7.3.1'));
+    // keyUsage: digitalSignature (bit 0) + keyEncipherment (bit 2) + keyCertSign
+    // (bit 5) -> 0xA4, 2 unused bits. keyCertSign lets TLS stacks accept the
+    // self-signed certificate as its own trust anchor (client certificates).
+    extensions.add(_extension('2.5.29.15', true, ASN1BitString([0xA4], unusedbits: 2).encodedBytes));
+    var eku = ASN1Sequence()
+      ..add(ASN1ObjectIdentifier.fromComponentString('1.3.6.1.5.5.7.3.1'))
+      ..add(ASN1ObjectIdentifier.fromComponentString('1.3.6.1.5.5.7.3.2'));
     extensions.add(_extension('2.5.29.37', false, eku.encodedBytes));
     var basic = ASN1Sequence(); // cA FALSE (default)
     extensions.add(_extension('2.5.29.19', true, basic.encodedBytes));
@@ -170,10 +195,42 @@ class SelfSignedCertificate {
   SecurityContext clientSecurityContext({bool withTrustedRoots = false}) =>
       SecurityContext(withTrustedRoots: withTrustedRoots)..setTrustedCertificatesBytes(utf8.encode(certificatePem));
 
+  /// Adds this certificate to the trusted certificates of [context] (e.g. a
+  /// server context that must accept this client certificate). Returns
+  /// [context].
+  SecurityContext trustedBy(SecurityContext context) {
+    context.setTrustedCertificatesBytes(utf8.encode(certificatePem));
+    return context;
+  }
+
+  static const _attributeOids = {
+    'cn': '2.5.4.3',
+    'ou': '2.5.4.11',
+    'o': '2.5.4.10',
+    'l': '2.5.4.7',
+    'st': '2.5.4.8',
+    'c': '2.5.4.6',
+    'street': '2.5.4.9',
+    'dc': '0.9.2342.19200300.100.1.25',
+    'uid': '0.9.2342.19200300.100.1.1',
+    'e': '1.2.840.113549.1.9.1',
+    'emailaddress': '1.2.840.113549.1.9.1',
+  };
+
+  static String _attributeOid(String type) {
+    var oid = _attributeOids[type.toLowerCase()];
+    if (oid != null) return oid;
+    if (RegExp(r'^\d+(\.\d+)+$').hasMatch(type)) return type;
+    throw ArgumentError('unknown attribute type in the subject: $type');
+  }
+
   static ASN1Set _rdn(String oid, String value) => ASN1Set()
     ..add(ASN1Sequence()
       ..add(ASN1ObjectIdentifier.fromComponentString(oid))
-      ..add(ASN1UTF8String(value)));
+      // dc, e-mail: IA5String; the rest UTF8String
+      ..add(oid == '0.9.2342.19200300.100.1.25' || oid == '1.2.840.113549.1.9.1'
+          ? ASN1IA5String(value)
+          : ASN1UTF8String(value)));
 
   static ASN1Object _time(DateTime t) =>
       t.year >= 2050 ? ASN1GeneralizedTime(t) : ASN1UtcTime(t);

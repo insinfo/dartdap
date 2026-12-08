@@ -24,3 +24,30 @@ class BindRequest extends RequestOp {
     return seq;
   }
 }
+
+/// A SASL bind request (RFC 4513 5.2):
+///
+///     AuthenticationChoice ::= CHOICE { ..., sasl [3] SaslCredentials }
+///     SaslCredentials ::= SEQUENCE { mechanism LDAPString,
+///                                    credentials OCTET STRING OPTIONAL }
+class SaslBindRequest extends BindRequest {
+  final String mechanism;
+  final List<int>? credentials;
+
+  static const int CRED_TYPE_SASL = 0xA3;
+
+  SaslBindRequest(DN bindDN, this.mechanism, [this.credentials]) : super(bindDN, '');
+
+  @override
+  ASN1Object toASN1() {
+    var seq = _startSequence();
+    seq.add(ASN1Integer.fromInt(3));
+    seq.add(_bindDN.octetString);
+    var sasl = ASN1Sequence(tag: CRED_TYPE_SASL);
+    sasl.add(ASN1OctetString(mechanism));
+    var c = credentials;
+    if (c != null) sasl.add(ASN1OctetString(Uint8List.fromList(c)));
+    seq.add(sasl);
+    return seq;
+  }
+}

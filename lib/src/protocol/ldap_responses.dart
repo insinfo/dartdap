@@ -44,23 +44,25 @@ class GenericResponse extends ResponseOp {
 class ExtendedResponse extends ResponseOp {
   static const int TYPE_EXTENDED_RESPONSE_OID = 0x8A;
   String? responseName;
+
+  /// The response value decoded as UTF-8.
   String? response;
+
+  /// The raw response value.
+  Uint8List? responseValue;
 
   /// The BER type for the extended response value element.
   static const int TYPE_EXTENDED_RESPONSE_VALUE = 0x8B;
 
   ExtendedResponse(LDAPMessage m) : super(m) {
-    if (m.elements.length >= 3) {
-      responseName = _elementAsString(m.elements[2]);
+    // the optional components follow the LDAPResult, identified by tag
+    for (var e in m.protocolOp.elements.skip(3)) {
+      if (e.tag == TYPE_EXTENDED_RESPONSE_OID) {
+        responseName = utf8.decode(e.valueBytes(), allowMalformed: true);
+      } else if (e.tag == TYPE_EXTENDED_RESPONSE_VALUE) {
+        responseValue = Uint8List.fromList(e.valueBytes());
+        response = utf8.decode(responseValue!, allowMalformed: true);
+      }
     }
-    // check for optional response
-    if (m.elements.length >= 4) {
-      response = _elementAsString(m.elements[3]);
-    }
-  }
-
-  String _elementAsString(ASN1Object obj) {
-    var octets = ASN1OctetString.fromBytes(obj.encodedBytes);
-    return octets.stringValue;
   }
 }

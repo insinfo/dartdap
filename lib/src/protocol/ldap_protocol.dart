@@ -1,6 +1,7 @@
 /// LDAP protocol messages.
 library;
 
+import 'dart:convert';
 import 'dart:typed_data';
 import 'package:asn1lib/asn1lib.dart';
 import 'package:logging/logging.dart';
@@ -21,6 +22,7 @@ part 'modify_request.dart';
 part 'moddn_request.dart';
 part 'compare_request.dart';
 part 'abandon_request.dart';
+part 'extended_request.dart';
 
 // top level constants
 // todo: Should we put these in a class?

@@ -3,13 +3,14 @@
 > **Unofficial fork of [dartdap](https://github.com/wstrange/dartdap)**
 > (by Warren Strange and contributors), maintained for the Jubarte project.
 > It is based on dartdap 0.11.3 and adds extensible match filters, request
-> controls on every LDAP operation and an in-memory LDAP server for tests. All credit for the original library goes
+> controls on every LDAP operation, an in-memory LDAP server with LDAP schemas and an
+> Active Directory emulator for tests. All credit for the original library goes
 > to the dartdap authors (see [AUTHORS](AUTHORS) and [LICENSE](LICENSE)).
 > Source: https://github.com/insinfo/dartdap
 
 ```yaml
 dependencies:
-  dartdap_plus: ^0.13.0
+  dartdap_plus: ^0.15.0
 ```
 
 ```dart
@@ -70,6 +71,44 @@ await ldap.modify(userDn, [
 ], controls: [PolicyHintsControl()]);
 ```
 
+### StartTLS, extended operations and SASL EXTERNAL (client)
+
+`LdapConnection` (not the abstract `Ldap` interface, so that other
+implementations keep compiling) has:
+
+* `Future<LdapExtendedResult> startTls()`: StartTLS (RFC 4511 4.14) on a
+  plain connection, after `open()` and before `bind()`. The server
+  certificate is checked with the `context` and `badCertificateHandler` of
+  the constructor (the `context` parameter, ignored before 0.15.0, is now
+  used for LDAPS and StartTLS). `isSecure` tells whether the connection is
+  encrypted; `reconnect()` repeats StartTLS and the bind.
+* `Future<String> whoAmI()`: "Who am I?" (RFC 4532), e.g. `dn:cn=admin,dc=example,dc=com`.
+* `Future<String?> passwordModify({String? userIdentity, String? oldPassword, String? newPassword})`:
+  Password Modify (RFC 3062); returns the generated password when
+  `newPassword` is omitted.
+* `Future<LdapResult> bindSaslExternal({String authorizationId = ''})`: SASL
+  EXTERNAL with the TLS client certificate of the `context`.
+* `Future<LdapExtendedResult> extendedOperation(String requestName, {List<int>? requestValue, List<Control> controls})`:
+  any extended operation, with the response name and value.
+* `DN.raw(String)`: a name sent without parsing or escaping (UPN and
+  `DOMAIN\login` binds of Active Directory, already escaped DNs). Attribute
+  maps accept `Uint8List` values (binary, e.g. `unicodePwd`).
+* Pending requests fail with `LdapSocketException` when the server closes
+  the connection, instead of waiting forever.
+
+```dart
+var ldap = LdapConnection(host: 'ldap.example.com', port: 389,
+    context: SecurityContext()..setTrustedCertificates('ca.pem'));
+await ldap.open();
+await ldap.startTls();
+await ldap.bind(dn: DN('cn=admin,dc=example,dc=com'), password: 'secret');
+print(await ldap.whoAmI());
+```
+
+Not implemented: NTLM, Kerberos / GSSAPI and the other SASL mechanisms,
+referral chasing, persistent search, LDAP transactions and replication
+(DirSync, content synchronization).
+
 ### In-memory LDAP server (`package:dartdap_plus/server.dart`)
 
 A pure Dart LDAP v3 server for tests and development, in the spirit of the
@@ -94,17 +133,44 @@ await server.listenSecure(cert.securityContext(), port: 10636); // ldaps://
 await server.close();
 ```
 
-* `LdapServer(InMemoryDirectory directory, {List<LdapServerInterceptor>? interceptors, int maxSizeLimit = 0, int maxPageSize = 0, bool allowAnonymousBind = true, Set<LdapOperationType>? authenticationRequired, int authenticationRequiredResultCode, String authenticationRequiredMessage, Map<String, String>? additionalBindCredentials, Set<String>? supportedControls})`
+* `LdapServer(InMemoryDirectory directory, {List<LdapServerInterceptor>? interceptors, int maxSizeLimit = 0, int maxPageSize = 0, bool allowAnonymousBind = true, Set<LdapOperationType>? authenticationRequired, int authenticationRequiredResultCode, String authenticationRequiredMessage, Map<String, String>? additionalBindCredentials, Set<String>? supportedControls, Set<String>? supportedExtensions, SecurityContext? startTlsContext, bool requestClientCertificate = false, int maxTimeLimit = 0, certificateMapper})`
   with `Future<int> listen({Object address = '127.0.0.1', int port = 0})`,
   `Future<int> listenSecure(SecurityContext context, {Object address = '127.0.0.1', int port = 0})`,
   `port`, `securePort`, `listeners`, `connectionCount` and `Future<void> close()`.
-  Many concurrent connections; bind (simple), search, add, modify, delete,
-  modify DN, compare, abandon, unbind and the "Who am I?" extended operation
-  (other extended operations get protocolError, as RFC 4511 requires, unless
-  an interceptor answers them). Request and response controls are decoded /
-  encoded; the simple paged results control (`1.2.840.113556.1.4.319`) is
-  implemented with cookies. Unsupported critical controls get
-  unavailableCriticalExtension.
+  Many concurrent connections; bind, search, add, modify, delete, modify DN,
+  compare, abandon and unbind. Request and response controls are decoded /
+  encoded; unsupported critical controls get unavailableCriticalExtension.
+* Extended operations (`supportedExtensions`, published in the root DSE;
+  others get protocolError, as RFC 4511 requires, unless an interceptor
+  answers them):
+  * StartTLS (`LdapServer.startTlsOid`, RFC 4511 4.14) on the plain
+    listeners when `startTlsContext` is set (it can be set or cleared at any
+    time); `op.context.isSecure` / `startedTls` / `peerCertificate` tell
+    interceptors how the connection is protected;
+  * "Who am I?" (RFC 4532);
+  * Password Modify (RFC 3062): the bound user changes the own password
+    (with the old one), `additionalBindCredentials` DNs change any password;
+    without a new password the server generates one. The password goes to the
+    first of `directory.passwordAttributes`.
+* Binds: simple, anonymous (`allowAnonymousBind`) and SASL EXTERNAL with a
+  TLS client certificate (LDAPS or StartTLS with `requestClientCertificate`;
+  the certificate must be trusted by the server context, e.g.
+  `clientCert.trustedBy(serverCert.securityContext())`). The certificate
+  subject is the bind DN (`certificateMapper` changes the mapping); an
+  `authzId` of `dn:<the same DN>` is accepted.
+* Controls (`supportedControls`): simple paged results (`.319`, with
+  cookies), server side sort (RFC 2891, `.473` / `.474`: several keys,
+  reverse order, ordering rules from the schema or by OID, also with
+  paging), tree delete (`.805`), permissive modify (`.1413`) and ManageDsaIT
+  (`2.16.840.1.113730.3.4.2`, accepted; there are no referral objects).
+  Show deleted (`.417`) is not supported: deleted entries are removed, there
+  are no tombstones.
+* Search time limit: the client `timeLimit`, capped by `maxTimeLimit`, ends
+  the search with timeLimitExceeded (3).
+* Root DSE: `namingContexts`, `supportedLDAPVersion`, `supportedControl`,
+  `supportedExtension`, `supportedFeatures` (`+`), `supportedSASLMechanisms`,
+  `vendorName`, `vendorVersion`, `subschemaSubentry` and
+  `directory.rootDseAttributes`.
 * `InMemoryDirectory({required List<String> baseDns, Schema? schema, bool enforceSchema = true, ...})`:
   schema-less storage, or schema checking (see below). Attribute names are case insensitive but keep their original
   spelling; DNs are normalized (`DistinguishedName`); values use
@@ -123,10 +189,15 @@ await server.close();
 * LDIF: `LdifReader.parse` / `parseEntries` (base64 `::`, folded lines,
   comments, raw UTF-8, `changetype` add / delete / modify / moddn) and
   `LdifWriter`.
-* `SelfSignedCertificate.generate({commonName, organization, dnsNames, ipAddresses, validity, keySize})`:
+* `SelfSignedCertificate.generate({commonName, subject, organization, dnsNames, ipAddresses, validity, keySize})`:
   RSA key and X.509 v3 certificate in pure Dart (pointycastle + asn1lib), with
-  `certificatePem`, `privateKeyPem`, `securityContext()` and
-  `clientSecurityContext()`.
+  `certificatePem`, `privateKeyPem`, `securityContext()`,
+  `clientSecurityContext()` and `trustedBy(context)`. With `subject` (a DN)
+  it is also a TLS client certificate for SASL EXTERNAL.
+
+Out of scope for the server: NTLM, Kerberos / GSSAPI, DIGEST-MD5 and other
+SASL mechanisms, referrals, replication (multi-master, DirSync, syncrepl),
+persistent search and transactions.
 
 #### Schema (RFC 4512)
 
@@ -243,6 +314,182 @@ See [example/ldap_server.dart](example/ldap_server.dart) and
 UPN / `DOMAIN\login` binds, `data 533` / `data 773`, `unicodePwd` only over
 TLS in UTF-16LE quotes, computed `memberOf`, unknown attributes refused,
 unique logins).
+
+#### Directory plugins, virtual and linked attributes
+
+`InMemoryDirectory` has extension points below the protocol, used by the
+Active Directory emulator and available to any application:
+
+* `directory.plugins` (`DirectoryPlugin`): `prepareAdd`, `prepareModify`,
+  `prepareModifyDn`, `prepareDelete` and `entryDeleted` run on every write
+  (LDAP, LDIF import or API call), before the schema check, and may add
+  generated attributes or refuse the change by throwing an
+  `LdapServerException`.
+* `directory.addVirtualAttribute(VirtualAttribute(name, compute))`: values
+  computed when read or matched (filters see them), returned by name or,
+  with `returnedByDefault`, with `*`.
+* `directory.addLinkedAttribute('member', 'memberOf')`: the back link is
+  computed from an index of the forward link, returned by name and usable in
+  filters; `referencingEntries(forward, dn)` queries the index.
+* Referential integrity: DN values of the linked attributes and of
+  `referentialIntegrityAttributes` follow renames and disappear with deletes.
+
+```dart
+var directory = InMemoryDirectory(baseDns: ['dc=example,dc=com'])
+  ..addLinkedAttribute('member', 'memberOf')
+  ..addVirtualAttribute(VirtualAttribute('entryDnLength', (d, e) => ['${e.dn.length}']));
+```
+
+### Active Directory emulator (`package:dartdap_plus/active_directory.dart`)
+
+`ActiveDirectoryEmulator` turns the in-memory server into a functional clone
+of an Active Directory domain controller, for tests, labs and small setups.
+It is not Active Directory: there is no NTLM, Kerberos, replication, Group
+Policy nor security descriptors (see the differences below), but LDAP
+applications see the behaviour they expect from a domain controller.
+
+```dart
+import 'package:dartdap_plus/active_directory.dart';
+
+var ad = ActiveDirectoryEmulator(
+  domain: 'corp.example.com',          // DC=corp,DC=example,DC=com, NetBIOS CORP
+  administratorPassword: 'Adm1n!2026', // CN=Administrator,CN=Users,...
+  passwordPolicy: const ActiveDirectoryPasswordPolicy(lockoutThreshold: 5),
+);
+var ana = ad.addUser('Ana Silva', sAMAccountName: 'ana', password: 'Initial#2026');
+ad.addGroup('Finance', members: [ana]);
+
+var server = ad.createServer();
+await server.listen(port: 0);
+await server.listenSecure(SelfSignedCertificate.generate(commonName: 'dc01.corp.example.com').securityContext(), port: 0);
+```
+
+What it does:
+
+* **Seeded domain**: the domain object (`domainDNS`, domain SID, password
+  policy), `CN=Users`, `CN=Computers`, `CN=Builtin`, `OU=Domain Controllers`
+  (with the `DC01` computer), `CN=System`, `CN=ForeignSecurityPrincipals`,
+  `CN=LostAndFound`, `CN=Program Data`, `CN=Managed Service Accounts`, the
+  accounts Administrator (RID 500), Guest (501, disabled) and krbtgt (502),
+  the groups Domain Admins / Users / Guests / Computers / Controllers, Schema
+  and Enterprise Admins, Cert Publishers, Group Policy Creator Owners,
+  Read-only Domain Controllers, Protected Users and the Builtin groups
+  (Administrators S-1-5-32-544, Users, Guests, Account / Server / Print /
+  Backup Operators, Remote Desktop Users) with their well known SIDs and
+  memberships, and the configuration and schema partitions (a `classSchema` /
+  `attributeSchema` entry per element of the schema subset).
+  `ad.addUser`, `addGroup`, `addComputer`, `addOrganizationalUnit`,
+  `addMember`, `setPassword` and `importLdif` add content without going
+  through LDAP.
+* **Identifiers and timestamps**, whatever the origin of the write (LDAP, LDIF,
+  API): `objectGUID`, `objectSid` (domain SID + RID from 1103), the full
+  `objectClass` chain, `objectCategory` (from `defaultObjectCategory`),
+  `instanceType`, `whenCreated` / `whenChanged`, `uSNCreated` / `uSNChanged`
+  (the root DSE has `highestCommittedUSN`), `nTSecurityDescriptor`,
+  `sAMAccountType`, a generated `sAMAccountName` when missing. Virtual
+  attributes: `distinguishedName`, `name`, `canonicalName`,
+  `createTimeStamp` / `modifyTimeStamp`, `primaryGroupToken`,
+  `msDS-User-Account-Control-Computed`, `msDS-UserPasswordExpiryTimeComputed`,
+  `msDS-PrincipalName`.
+* **Accounts**: defaults of `userAccountControl` (514 / 546 without a
+  password, 4128 for computers), `primaryGroupID` (513, computers 515),
+  `pwdLastSet`, `accountExpires`, `badPwdCount`, `logonCount`...; unique
+  `sAMAccountName` (`00000524`) and `userPrincipalName` (`000021C8`); 20
+  character logins (16 for computers) without `"/\[]:;|=,+*?<>@`
+  (`00000523`); RDN of 64 characters and the `rangeUpper` of the schema
+  (`00002082`); enabling an account without a password is refused
+  (`0000052D`); computed bits of `userAccountControl` are ignored;
+  `pwdLastSet` accepts only `0` and `-1`; `lockoutTime` only `0` (unlock);
+  `primaryGroupID` needs the membership; critical system objects cannot be
+  deleted.
+* **Bind** by DN, user principal name (also the implicit `login@domain`),
+  `CORP\login` / `corp.example.com\login` or `<SID=...>`. The client sends
+  such names with `DN.raw(...)`. An empty password is an anonymous bind.
+  Failures have the Active Directory message
+  `80090308: LdapErr: DSID-0C09044E, comment: AcceptSecurityContext error, data 52e, v4563`
+  with `data` 52e (wrong password or unknown user; `unknownUserBindData` =
+  525 to tell them apart), 530 (`logonHours`), 531 (`userWorkstations`),
+  532 (password expired, `maxPwdAge`), 533 (disabled), 701
+  (`accountExpires`), 773 (`pwdLastSet` = 0) and 775 (locked out). Wrong
+  passwords increment `badPwdCount` / `badPasswordTime` and lock the account
+  (`lockoutTime`) at `lockoutThreshold`, for `lockoutDuration` (within
+  `lockOutObservationWindow`); a successful bind updates `lastLogon`,
+  `lastLogonTimestamp` and `logonCount`.
+* **Passwords** (`unicodePwd`, the password in double quotes encoded as
+  UTF-16LE, `AdPassword.encodeUnicodePwd`): only over TLS (`0000001F`
+  otherwise); never returned nor comparable; stored as NT hashes with the
+  history in `ntPwdHistory`. A *replace* is an administrative reset (no old
+  password, no history, no minimum age, unless the request has the policy
+  hints control `PolicyHintsControl`, 1.2.840.113556.1.4.2239 or the
+  deprecated .2066); *delete old + add new* is the user change (wrong old
+  password: `00000056`; history and `minPwdAge` enforced). Policy failures
+  give `0000052D ... Att 9005a (unicodePwd)`.
+* **Password policy** (`ActiveDirectoryPasswordPolicy`): length,
+  complexity (three of upper case, lower case, digits, symbols; not
+  containing the login nor parts of the display name), history, minimum and
+  maximum age, lockout threshold, duration and window. The values live in
+  the domain object (`minPwdLength`, `pwdProperties`, `pwdHistoryLength`,
+  `minPwdAge`, `maxPwdAge`, `lockoutThreshold`...) and can be changed over
+  LDAP.
+* **Groups**: `memberOf` (and `directReports`, `managedObjects`) as
+  back links, kept up to date on rename and delete and usable in filters;
+  `member` errors as in AD (`00000562` already a member, `00000561` not a
+  member, `0000208D` no such object); `tokenGroups` (base scope: the
+  transitive security groups plus the primary group); `groupType` and
+  `sAMAccountType`.
+* **Searches**: `(objectCategory=person)` short names, `objectSid` in the
+  string form, ambiguous name resolution `(anr=Ana S)`, extended DNs
+  `<GUID=...>`, `<SID=...>` and `<WKGUID=...,DC=...>`, range retrieval
+  (`member;range=0-1499`, `MaxValRange` 1500), `MaxPageSize` 1000 (a search
+  without paging stops with sizeLimitExceeded; paged results work), the AD
+  root DSE (`defaultNamingContext`, `configurationNamingContext`,
+  `schemaNamingContext`, `rootDomainNamingContext`, `dnsHostName`,
+  `ldapServiceName`, `serverName`, `dsServiceName`, `supportedControl`,
+  `supportedLDAPPolicies`, `supportedCapabilities`, `domainFunctionality`,
+  `forestFunctionality`, `domainControllerFunctionality`, `currentTime`,
+  `highestCommittedUSN`...).
+* **Access**: only the root DSE is anonymous (`000004DC` "a successful bind
+  must be completed"); administrators (members, also nested, of Domain
+  Admins, Enterprise Admins or Administrators, `administratorDns`, the
+  server's `additionalBindCredentials`) write everything; users change their
+  own password and the personal attributes of their entry
+  (`selfWritableAttributes`); the rest is `00000005` insufficientAccessRights.
+* **TLS**: LDAPS and StartTLS (`ad.createServer(startTlsContext: ...)`);
+  `unicodePwd` writes work after StartTLS, as on a domain controller. The
+  root DSE lists StartTLS and "Who am I?" (answered as `u:CORP\login`);
+  Password Modify (RFC 3062) is not available, as in AD. Server side sort,
+  tree delete (critical system objects are protected) and permissive modify
+  work.
+* **Errors**: other failures are rewritten in the AD format (`0000208D` with
+  the best match, `00002071`, `00002015`, `00000057`, `0000202F`...)
+  (`AdErrors`). The Win32 codes and `data` values are those of Active
+  Directory; the `DSID-...` parts are representative.
+
+Helpers: `Sid` (string / binary SIDs), `FileTime`, `AdGuid`, `AdPassword`
+(`unicodePwd` encoding, NT hash), `UserAccountControl`, `GroupType`,
+`SamAccountType`, `BindData`, `WellKnownRid`. The clock (`clock`) and the
+random generator (`random`) can be given for reproducible tests.
+
+Differences from a real domain controller:
+
+* No NTLM, Kerberos / GSSAPI, GSS-SPNEGO or DIGEST-MD5, replication
+  (DirSync, multi-master), global catalog, Group Policy, DNS, trusts, the
+  recycle bin or tombstones (no show deleted control). Simple binds and SASL
+  EXTERNAL only.
+* Access control is the simple model above: `nTSecurityDescriptor` is stored
+  but not evaluated (no ACLs, no "User cannot change password" ACE; the
+  `PASSWD_CANT_CHANGE` flag is honoured instead).
+* The schema is a subset (24 classes, 497 attributes of Windows Server 2008
+  R2); `objectClass` values outside it are refused.
+* Passwords are kept as NT hashes only (no Kerberos keys,
+  `supplementalCredentials` or LM hashes); fine-grained password policies
+  (PSOs) are not supported.
+* `tokenGroups` has no SIDs of other domains, `sIDHistory` nor
+  well known SIDs such as Authenticated Users.
+* `DSID-...` values and some message texts differ.
+
+See [example/active_directory.dart](example/active_directory.dart) and
+`test/active_directory_test.dart`.
 
 ---
 

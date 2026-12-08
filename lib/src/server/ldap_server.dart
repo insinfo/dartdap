@@ -15,10 +15,30 @@ import 'distinguished_name.dart';
 import 'in_memory_directory.dart';
 import 'ldap_entry.dart';
 import 'operations.dart';
+import 'schema/matching.dart';
 import 'server_codec.dart';
 import 'server_exception.dart';
 
 final Logger _log = Logger('ldap.server');
+
+/// The default [LdapServer.certificateMapper]: the subject of the
+/// certificate as an LDAP DN (`/DC=com/DC=example/CN=Ana` becomes
+/// `CN=Ana,DC=example,DC=com`).
+String? defaultCertificateMapper(X509Certificate certificate, LdapClientContext context) {
+  var subject = certificate.subject.trim();
+  if (subject.isEmpty) return null;
+  if (!subject.startsWith('/')) return subject; // already "CN=..., O=..."
+  var parts = subject.substring(1).split('/').where((p) => p.contains('=')).toList();
+  if (parts.isEmpty) return null;
+  String rdn(String p) {
+    var i = p.indexOf('=');
+    var type = p.substring(0, i);
+    if (type == 'emailAddress') type = 'E';
+    return '$type=${escapeDnValue(p.substring(i + 1))}';
+  }
+
+  return parts.reversed.map(rdn).join(',');
+}
 
 /// A listening socket of an [LdapServer].
 class LdapListener {
@@ -34,12 +54,19 @@ class LdapListener {
 
 /// An LDAP v3 server (RFC 4511) backed by an [InMemoryDirectory].
 ///
-/// Intended for tests and development: it serves plain LDAP ([listen]) and
-/// LDAPS ([listenSecure]) to many concurrent clients, supports bind (simple),
-/// search (all filters, including extensible match, and the simple paged
-/// results control), add, modify, delete, modify DN, compare, abandon,
-/// unbind and the "Who am I?" extended operation. Behaviour can be adapted
-/// with [interceptors] (see [LdapServerInterceptor]).
+/// Intended for tests and development: it serves plain LDAP ([listen]),
+/// LDAPS ([listenSecure]) and StartTLS ([startTlsContext]) to many
+/// concurrent clients and supports bind (simple and SASL EXTERNAL with TLS
+/// client certificates), search (all filters, including extensible match),
+/// add, modify, delete, modify DN, compare, abandon and unbind, the
+/// extended operations StartTLS (RFC 4511), "Who am I?" (RFC 4532) and
+/// Password Modify (RFC 3062), and the controls simple paged results
+/// (RFC 2696), server side sort (RFC 2891), tree delete, permissive modify
+/// and ManageDsaIT (RFC 3296). Behaviour can be adapted with
+/// [interceptors] (see [LdapServerInterceptor]).
+///
+/// NTLM, Kerberos / GSSAPI and other SASL mechanisms, referrals,
+/// replication and persistent search are not implemented.
 ///
 /// ```dart
 /// var directory = InMemoryDirectory(baseDns: ['dc=example,dc=com']);
@@ -53,6 +80,33 @@ class LdapListener {
 class LdapServer {
   /// "Who am I?" extended operation (RFC 4532).
   static const whoAmIOid = '1.3.6.1.4.1.4203.1.11.3';
+
+  /// StartTLS extended operation (RFC 4511 4.14).
+  static const startTlsOid = '1.3.6.1.4.1.1466.20037';
+
+  /// Password Modify extended operation (RFC 3062).
+  static const passwordModifyOid = '1.3.6.1.4.1.4203.1.11.1';
+
+  /// Server side sort request / response controls (RFC 2891).
+  static const sortRequestOid = '1.2.840.113556.1.4.473';
+  static const sortResponseOid = '1.2.840.113556.1.4.474';
+
+  /// Tree delete control: deletes an entry with its subtree.
+  static const treeDeleteOid = '1.2.840.113556.1.4.805';
+
+  /// Permissive modify control: adding an existing value or deleting a
+  /// missing one is not an error.
+  static const permissiveModifyOid = '1.2.840.113556.1.4.1413';
+
+  /// ManageDsaIT control (RFC 3296). Accepted; the server has no referral
+  /// objects, so it changes nothing.
+  static const manageDsaItOid = '2.16.840.1.113730.3.4.2';
+
+  /// "All operational attributes" feature (`+`, RFC 3673).
+  static const allOperationalAttributesFeature = '1.3.6.1.4.1.4203.1.5.1';
+
+  /// The version published as `vendorVersion` in the root DSE.
+  static const vendorVersion = '0.15.0';
 
   final InMemoryDirectory directory;
 
@@ -90,6 +144,29 @@ class LdapServer {
   /// and may handle / remove controls).
   final Set<String> supportedControls;
 
+  /// OIDs of the extended operations the server answers (published in the
+  /// root DSE). StartTLS is added by [startTlsContext]. Others get
+  /// protocolError, unless an interceptor answers them.
+  final Set<String> supportedExtensions;
+
+  /// Maximum duration of a search in seconds (0 = no limit). The client
+  /// time limit is capped to it; when it expires the search ends with
+  /// timeLimitExceeded (3).
+  int maxTimeLimit;
+
+  /// Ask TLS clients (LDAPS and StartTLS) for a certificate, for SASL
+  /// EXTERNAL binds. The certificate must be trusted by the security
+  /// context (see [SelfSignedCertificate.trustedBy]).
+  bool requestClientCertificate;
+
+  /// Maps a TLS client certificate to the DN of a SASL EXTERNAL bind. The
+  /// default uses the certificate subject as the DN (`CN=Ana,DC=example,
+  /// DC=com`); the entry (or an [additionalBindCredentials] DN) must exist.
+  /// Return null to refuse the certificate.
+  String? Function(X509Certificate certificate, LdapClientContext context)? certificateMapper;
+
+  SecurityContext? _startTlsContext;
+
   final List<LdapListener> _listeners = [];
   final Set<_Connection> _connections = {};
   int _nextConnectionId = 1;
@@ -106,12 +183,45 @@ class LdapServer {
     this.authenticationRequiredMessage = 'Authentication is required for this operation',
     Map<String, String>? additionalBindCredentials,
     Set<String>? supportedControls,
+    Set<String>? supportedExtensions,
+    SecurityContext? startTlsContext,
+    this.requestClientCertificate = false,
+    this.maxTimeLimit = 0,
+    this.certificateMapper,
   })  : interceptors = interceptors ?? [],
         authenticationRequired = authenticationRequired ?? {},
         additionalBindCredentials = additionalBindCredentials ?? {},
-        supportedControls = supportedControls ?? {SimplePagedResultsControl.OID} {
-    directory.rootDseAttributes.putIfAbsent('supportedControl', () => this.supportedControls.toList());
-    directory.rootDseAttributes.putIfAbsent('supportedExtension', () => [whoAmIOid]);
+        supportedControls = supportedControls ??
+            {
+              SimplePagedResultsControl.OID,
+              sortRequestOid,
+              treeDeleteOid,
+              permissiveModifyOid,
+              manageDsaItOid,
+            },
+        supportedExtensions = supportedExtensions ?? {whoAmIOid, passwordModifyOid},
+        _startTlsContext = startTlsContext {
+    if (startTlsContext != null) this.supportedExtensions.add(startTlsOid);
+    var root = directory.rootDseAttributes;
+    root.putIfAbsent('supportedControl', () => this.supportedControls.toList());
+    root.putIfAbsent('supportedExtension', () => this.supportedExtensions.toList());
+    root.putIfAbsent('supportedFeatures', () => [allOperationalAttributesFeature]);
+    root.putIfAbsent('supportedSASLMechanisms', () => ['EXTERNAL']);
+    root.putIfAbsent('vendorVersion', () => vendorVersion);
+  }
+
+  /// The security context of StartTLS, or null when StartTLS is not offered.
+  /// Setting it adds / removes [startTlsOid] in [supportedExtensions] and
+  /// republishes `supportedExtension` in the root DSE.
+  SecurityContext? get startTlsContext => _startTlsContext;
+  set startTlsContext(SecurityContext? context) {
+    _startTlsContext = context;
+    if (context == null) {
+      supportedExtensions.remove(startTlsOid);
+    } else {
+      supportedExtensions.add(startTlsOid);
+    }
+    directory.rootDseAttributes['supportedExtension'] = supportedExtensions.toList();
   }
 
   /// The listeners currently open.
@@ -139,7 +249,7 @@ class LdapServer {
   /// Starts an LDAPS listener using [context] (see [SelfSignedCertificate]).
   /// [port] 0 picks a free port. Returns the port.
   Future<int> listenSecure(SecurityContext context, {Object address = '127.0.0.1', int port = 0}) async {
-    var s = await SecureServerSocket.bind(address, port, context);
+    var s = await SecureServerSocket.bind(address, port, context, requestClientCertificate: requestClientCertificate);
     s.listen((socket) => _accept(socket, true),
         onError: (Object e) => _log.fine('TLS listener error: $e'));
     _listeners.add(LdapListener._(s.address, s.port, true, s.close));
@@ -163,6 +273,9 @@ class LdapServer {
     socket.setOption(SocketOption.tcpNoDelay, true);
     var context = LdapClientContext(
         _nextConnectionId++, secure, socket.remoteAddress, socket.remotePort, socket.port, this);
+    if (socket is SecureSocket) {
+      setContextSecure(context, startedTls: false, peerCertificate: socket.peerCertificate);
+    }
     var c = _Connection(this, socket, context);
     _connections.add(c);
     _log.fine('Connection $context');
@@ -172,6 +285,13 @@ class LdapServer {
   Uint8List _newCookie() => Uint8List.fromList(List.generate(12, (_) => _random.nextInt(256)));
 }
 
+class _SortKey {
+  final String attribute;
+  final String? rule;
+  final bool reverse;
+  _SortKey(this.attribute, this.rule, this.reverse);
+}
+
 class _PagedState {
   final List<LdapEntry> remaining;
   _PagedState(this.remaining);
@@ -179,8 +299,11 @@ class _PagedState {
 
 class _Connection {
   final LdapServer server;
-  final Socket socket;
+  Socket socket;
   final LdapClientContext context;
+  StreamSubscription<Uint8List>? _subscription;
+  // a StartTLS request was read: no more reads until TLS is set up
+  bool _startingTls = false;
   var _pending = <int>[];
   Future<void> _queue = Future.value();
   final Set<int> _abandoned = {};
@@ -192,7 +315,7 @@ class _Connection {
   InMemoryDirectory get directory => server.directory;
 
   void start() {
-    socket.listen(_onData, onError: (Object e) => close(), onDone: close, cancelOnError: true);
+    _subscription = socket.listen(_onData, onError: (Object e) => close(), onDone: close, cancelOnError: true);
   }
 
   void close() {
@@ -225,7 +348,7 @@ class _Connection {
 
   void _onData(Uint8List data) {
     _pending.addAll(data);
-    while (!_closed) {
+    while (!_closed && !_startingTls) {
       int? len;
       try {
         len = BerElement.encodedLength(_pending);
@@ -251,6 +374,11 @@ class _Connection {
         _disconnect('Malformed LDAP message: $e');
         return;
       }
+      if (op.tag == LdapServerCodec.extendedRequest && _isStartTls(op)) {
+        // stop reading: the next bytes are the TLS handshake
+        _startingTls = true;
+        _subscription?.pause();
+      }
       if (op.tag == LdapServerCodec.abandonRequest) {
         try {
           _abandoned.add(op.asInt);
@@ -263,6 +391,42 @@ class _Connection {
         _log.severe('Error processing message $id', e, st);
         _disconnect('Internal error');
       });
+    }
+  }
+
+  static bool _isStartTls(BerElement op) {
+    try {
+      return op.children.any((p) => p.tag == 0x80 && p.asString == LdapServer.startTlsOid);
+    } on Object {
+      return false;
+    }
+  }
+
+  // resumes reading after a refused StartTLS
+  void _resumeReading() {
+    if (!_startingTls) return;
+    _startingTls = false;
+    _subscription?.resume();
+    if (_pending.isNotEmpty) _onData(Uint8List(0));
+  }
+
+  Future<void> _startTls(SecurityContext tlsContext) async {
+    var buffered = _pending.isEmpty ? null : List<int>.from(_pending);
+    _pending = <int>[];
+    var old = _subscription;
+    _subscription = null;
+    try {
+      var secure = await SecureSocket.secureServer(socket, tlsContext,
+          bufferedData: buffered, requestClientCertificate: server.requestClientCertificate);
+      await old?.cancel();
+      socket = secure;
+      setContextSecure(context, startedTls: true, peerCertificate: secure.peerCertificate);
+      _startingTls = false;
+      _subscription = secure.listen(_onData, onError: (Object e) => close(), onDone: close, cancelOnError: true);
+      _log.fine('TLS started on ${context.connectionId}');
+    } on Object catch (e) {
+      _log.fine('StartTLS failed on ${context.connectionId}: $e');
+      close();
     }
   }
 
@@ -397,6 +561,7 @@ class _Connection {
 
   LdapOperationResult _executeBind(BindOperation op) {
     if (op.saslMechanism != null) {
+      if (op.saslMechanism!.toUpperCase() == 'EXTERNAL') return _externalBind(op);
       throw LdapServerException(
           ResultCode.AUTH_METHOD_NOT_SUPPORTED, 'SASL ${op.saslMechanism} is not supported');
     }
@@ -419,6 +584,28 @@ class _Connection {
     }
     if (directory.checkPassword(op.dn, op.password)) return LdapOperationResult.success();
     throw LdapServerException(ResultCode.INVALID_CREDENTIALS, 'Invalid credentials');
+  }
+
+  // SASL EXTERNAL (RFC 4422 appendix A) with the TLS client certificate
+  LdapOperationResult _externalBind(BindOperation op) {
+    var cert = context.peerCertificate;
+    if (!context.isSecure || cert == null) {
+      throw LdapServerException(ResultCode.INAPPROPRIATE_AUTHENTICATION, 'SASL EXTERNAL needs a TLS client certificate');
+    }
+    var dn = (server.certificateMapper ?? defaultCertificateMapper)(cert, context);
+    if (dn == null) throw LdapServerException(ResultCode.INVALID_CREDENTIALS, 'Certificate not mapped to an entry');
+    var known = server.additionalBindCredentials.keys.any((k) => DistinguishedName.equal(k, dn)) ||
+        directory.entryExists(dn);
+    if (!known) throw LdapServerException(ResultCode.INVALID_CREDENTIALS, 'No entry for the certificate subject');
+    var authzId = utf8.decode(op.saslCredentials ?? const <int>[], allowMalformed: true).trim();
+    if (authzId.isNotEmpty) {
+      var asked = authzId.toLowerCase().startsWith('dn:') ? authzId.substring(3) : null;
+      if (asked == null || !DistinguishedName.equal(asked, dn)) {
+        throw LdapServerException(ResultCode.INSUFFICIENT_ACCESS_RIGHTS, 'Authorization identity not allowed');
+      }
+    }
+    op.dn = directory.getEntryRef(dn)?.dn ?? dn;
+    return LdapOperationResult.success();
   }
 
   // ---------------------------------------------------------------------
@@ -447,9 +634,16 @@ class _Connection {
     });
     if (op.responseEntries != null) entries = op.responseEntries!;
 
+    var limit = op.timeLimit;
+    if (server.maxTimeLimit > 0 && (limit <= 0 || limit > server.maxTimeLimit)) limit = server.maxTimeLimit;
+    var deadline = limit > 0 ? op.startTime.add(Duration(seconds: limit)) : null;
     for (var entry in entries) {
       if (_closed) return;
       if (_abandoned.remove(id)) return;
+      if (deadline != null && DateTime.now().isAfter(deadline)) {
+        result = LdapOperationResult(ResultCode.TIME_LIMIT_EXCEEDED, diagnosticMessage: 'Time limit exceeded');
+        break;
+      }
       LdapEntry? out = entry;
       for (var i in List.of(server.interceptors)) {
         try {
@@ -470,13 +664,19 @@ class _Connection {
   }
 
   (List<LdapEntry>, LdapOperationResult) _executeSearch(SearchOperation op) {
+    var sort = _sortKeys(op);
     var paged = op.requestControls.whereType<SimplePagedResultsControl>().firstOrNull;
-    if (paged != null) return _pagedSearch(op, paged);
+    if (paged != null) return _pagedSearch(op, paged, sort);
 
     var limit = op.sizeLimit;
     if (server.maxSizeLimit > 0 && (limit <= 0 || limit > server.maxSizeLimit)) limit = server.maxSizeLimit;
     var list = directory.search(op.baseDn,
-        scope: op.scope, filter: op.filter, attributes: op.attributes, sizeLimit: limit > 0 ? limit + 1 : 0);
+        scope: op.scope,
+        filter: op.filter,
+        attributes: sort == null ? op.attributes : [...op.attributes, ...sort.map((k) => k.attribute)],
+        // sorting needs all the entries
+        sizeLimit: limit > 0 && sort == null ? limit + 1 : 0);
+    if (sort != null) list = _sort(op, list, sort);
     if (limit > 0 && list.length > limit) {
       return (
         list.sublist(0, limit),
@@ -486,11 +686,19 @@ class _Connection {
     return (list, LdapOperationResult.success());
   }
 
-  (List<LdapEntry>, LdapOperationResult) _pagedSearch(SearchOperation op, SimplePagedResultsControl paged) {
+  (List<LdapEntry>, LdapOperationResult) _pagedSearch(
+      SearchOperation op, SimplePagedResultsControl paged, List<_SortKey>? sort) {
     List<LdapEntry> all;
     if (paged.cookie.isEmpty) {
       all = directory.search(op.baseDn,
-          scope: op.scope, filter: op.filter, attributes: op.attributes, sizeLimit: op.sizeLimit);
+          scope: op.scope,
+          filter: op.filter,
+          attributes: sort == null ? op.attributes : [...op.attributes, ...sort.map((k) => k.attribute)],
+          sizeLimit: sort == null ? op.sizeLimit : 0);
+      if (sort != null) {
+        all = _sort(op, all, sort);
+        if (op.sizeLimit > 0 && all.length > op.sizeLimit) all = all.sublist(0, op.sizeLimit);
+      }
     } else {
       var state = _paged.remove(_hex(paged.cookie));
       if (state == null) {
@@ -517,6 +725,111 @@ class _Connection {
   }
 
   static String _hex(List<int> b) => b.map((e) => e.toRadixString(16).padLeft(2, '0')).join();
+
+  // the keys of a server side sort request control, or null
+  List<_SortKey>? _sortKeys(SearchOperation op) {
+    var c = op.requestControls.where((c) => c.oid == LdapServer.sortRequestOid).firstOrNull;
+    if (c == null) return null;
+    if (c is ServerSideSortRequestControl) {
+      return [for (var k in c.sortKeys) _SortKey(k.attributeDescription, k.orderMatchingRule, k.isReverseOrder)];
+    }
+    var value = c is GenericControl ? c.value : null;
+    if (value == null) throw LdapServerException(ResultCode.PROTOCOL_ERROR, 'Sort control without value');
+    var keys = <_SortKey>[];
+    for (var k in BerElement.decode(Uint8List.fromList(value)).children) {
+      var parts = k.children;
+      String? rule;
+      var reverse = false;
+      for (var p in parts.skip(1)) {
+        if (p.tag == 0x80) rule = p.asString;
+        if (p.tag == 0x81) reverse = p.content.isNotEmpty && p.content.first != 0;
+      }
+      keys.add(_SortKey(parts.first.asString, rule, reverse));
+    }
+    if (keys.isEmpty) throw LdapServerException(ResultCode.PROTOCOL_ERROR, 'Sort control without keys');
+    return keys;
+  }
+
+  // sorts [entries] (RFC 2891): entries without a value come last; the
+  // attributes added for sorting are removed again
+  List<LdapEntry> _sort(SearchOperation op, List<LdapEntry> entries, List<_SortKey> keys) {
+    var requested = op.attributes.map((a) => a.toLowerCase()).toSet();
+    var all = requested.isEmpty || requested.contains('*');
+    var comparators = <int Function(List<int>, List<int>)>[];
+    var sortResult = 0;
+    String? failed;
+    for (var k in keys) {
+      var m = k.rule != null ? ValueMatcher.forRule(k.rule!) : directory.orderingMatcherFor(k.attribute);
+      if (k.rule != null && (m == null || !m.hasOrdering)) {
+        sortResult = ResultCode.INAPPROPRIATE_MATCHING;
+        failed = k.attribute;
+        comparators.add(_legacyCompare);
+      } else {
+        comparators.add(m != null && m.hasOrdering ? m.compare : _legacyCompare);
+      }
+    }
+    if (sortResult != 0) {
+      var critical = op.requestControls.any((c) => c.oid == LdapServer.sortRequestOid && c.isCritical);
+      op.responseControls.add(_sortResponse(sortResult, failed));
+      if (critical) throw LdapServerException(ResultCode.UNAVAILABLE_CRITICAL_EXTENSION, 'Cannot sort by $failed');
+      return _stripSortAttributes(entries, keys, requested, all);
+    }
+    // the smallest (or, reversed, largest) value of each key
+    List<int>? keyValue(LdapEntry e, int i) {
+      var values = e.get(keys[i].attribute)?.values;
+      if (values == null || values.isEmpty) return null;
+      var best = values.first;
+      for (var v in values.skip(1)) {
+        var c = comparators[i](v, best);
+        if (keys[i].reverse ? c > 0 : c < 0) best = v;
+      }
+      return best;
+    }
+
+    var decorated = [for (var e in entries) (e, [for (var i = 0; i < keys.length; i++) keyValue(e, i)])];
+    decorated.sort((a, b) {
+      for (var i = 0; i < keys.length; i++) {
+        var x = a.$2[i];
+        var y = b.$2[i];
+        if (x == null && y == null) continue;
+        if (x == null) return 1;
+        if (y == null) return -1;
+        var c = comparators[i](x, y);
+        if (c != 0) return keys[i].reverse ? -c : c;
+      }
+      return 0;
+    });
+    op.responseControls.add(_sortResponse(0, null));
+    return _stripSortAttributes([for (var d in decorated) d.$1], keys, requested, all);
+  }
+
+  static List<LdapEntry> _stripSortAttributes(
+      List<LdapEntry> entries, List<_SortKey> keys, Set<String> requested, bool all) {
+    if (all) return entries;
+    var extra = keys.map((k) => k.attribute.toLowerCase()).where((a) => !requested.contains(a)).toList();
+    if (extra.isEmpty) return entries;
+    for (var e in entries) {
+      for (var a in extra) {
+        e.removeAttribute(a);
+      }
+    }
+    return entries;
+  }
+
+  static int _legacyCompare(List<int> a, List<int> b) {
+    var x = utf8.decode(a, allowMalformed: true);
+    var y = utf8.decode(b, allowMalformed: true);
+    var nx = int.tryParse(x);
+    var ny = int.tryParse(y);
+    if (nx != null && ny != null) return nx.compareTo(ny);
+    return x.toLowerCase().compareTo(y.toLowerCase());
+  }
+
+  static Control _sortResponse(int result, String? attribute) {
+    var s = ASN1Sequence()..add(ASN1Enumerated(result));
+    if (attribute != null) s.add(ASN1OctetString(attribute, tag: 0x80));
+    return GenericControl(LdapServer.sortResponseOid, value: s.encodedBytes);
+  }
 
   // ---------------------------------------------------------------------
   // updates
@@ -556,7 +869,8 @@ class _Connection {
           directory.checkClientModifiable(m.attributeName);
         }
       }
-      directory.modify(o.dn, o.modifications);
+      directory.modify(o.dn, o.modifications,
+          permissive: o.requestControls.any((c) => c.oid == LdapServer.permissiveModifyOid));
       return LdapOperationResult.success();
     });
     result = await _after(op, result, (i, o, r) => i.processModifyResult(o, r));
@@ -566,7 +880,7 @@ class _Connection {
   Future<void> _delete(int id, BerElement e, List<Control> controls) async {
     var op = DeleteOperation(context, id, controls, e.asString);
     var result = await _before(op, (i, o) => i.processDeleteRequest(o), (o) {
-      directory.delete(o.dn);
+      directory.delete(o.dn, subtree: o.requestControls.any((c) => c.oid == LdapServer.treeDeleteOid));
       return LdapOperationResult.success();
     });
     result = await _after(op, result, (i, o, r) => i.processDeleteResult(o, r));
@@ -606,15 +920,86 @@ class _Connection {
       if (p.tag == 0x81) value = Uint8List.fromList(p.content);
     }
     var op = ExtendedOperation(context, id, controls, name ?? '', value);
+    var startTls = op.requestName == LdapServer.startTlsOid;
     var result = await _before(op, (i, o) => i.processExtendedRequest(o), (o) {
-      if (o.requestName == LdapServer.whoAmIOid) {
-        var authz = context.isAuthenticated ? 'dn:${context.bindDn}' : '';
-        return LdapOperationResult(ResultCode.OK, responseValue: utf8.encode(authz));
+      if (!server.supportedExtensions.contains(o.requestName)) {
+        // RFC 4511 4.12: unknown request names get protocolError
+        throw LdapServerException(ResultCode.PROTOCOL_ERROR, 'Unsupported extended operation ${o.requestName}');
       }
-      // RFC 4511 4.12: unknown request names get protocolError
+      switch (o.requestName) {
+        case LdapServer.whoAmIOid:
+          var authz = context.isAuthenticated ? 'dn:${context.bindDn}' : '';
+          return LdapOperationResult(ResultCode.OK, responseValue: utf8.encode(authz));
+        case LdapServer.startTlsOid:
+          if (server.startTlsContext == null) {
+            throw LdapServerException(ResultCode.PROTOCOL_ERROR, 'StartTLS is not configured');
+          }
+          if (context.isSecure) throw LdapServerException(ResultCode.OPERATIONS_ERROR, 'TLS is already in use');
+          return LdapOperationResult(ResultCode.OK, responseName: LdapServer.startTlsOid);
+        case LdapServer.passwordModifyOid:
+          return _passwordModify(o);
+      }
       throw LdapServerException(ResultCode.PROTOCOL_ERROR, 'Unsupported extended operation ${o.requestName}');
     });
     result = await _after(op, result, (i, o, r) => i.processExtendedResult(o, r));
+    if (startTls) result.responseName ??= LdapServer.startTlsOid;
     _sendResult(id, LdapServerCodec.extendedResponse, result, op.responseControls);
+    if (startTls) {
+      var tlsContext = server.startTlsContext;
+      if (result.isSuccess && tlsContext != null && !_closed) {
+        await _startTls(tlsContext);
+      } else {
+        _resumeReading();
+      }
+    }
+  }
+
+  // Password Modify (RFC 3062): changes the password of the bound user or,
+  // for an administrator (an additionalBindCredentials DN), of any user
+  LdapOperationResult _passwordModify(ExtendedOperation op) {
+    if (!context.isAuthenticated) {
+      throw LdapServerException(ResultCode.UNWILLING_TO_PERFORM, 'Password Modify needs an authenticated connection');
+    }
+    String? user;
+    List<int>? oldPassword;
+    List<int>? newPassword;
+    if (op.requestValue != null && op.requestValue!.isNotEmpty) {
+      for (var p in BerElement.decode(op.requestValue!).children) {
+        if (p.tag == 0x80) user = p.asString;
+        if (p.tag == 0x81) oldPassword = p.content;
+        if (p.tag == 0x82) newPassword = p.content;
+      }
+    }
+    var admin = server.additionalBindCredentials.keys.any((k) => DistinguishedName.equal(k, context.bindDn));
+    var target = user == null || user.isEmpty ? context.bindDn : user;
+    if (target.toLowerCase().startsWith('dn:')) target = target.substring(3);
+    var self = DistinguishedName.equal(target, context.bindDn);
+    if (!self && !admin) {
+      throw LdapServerException(ResultCode.INSUFFICIENT_ACCESS_RIGHTS, 'Only administrators change other passwords');
+    }
+    var entry = directory.getEntryRef(target);
+    if (entry == null) throw LdapServerException(ResultCode.NO_SUCH_OBJECT, 'No such user: $target');
+    if (directory.passwordAttributes.isEmpty) {
+      throw LdapServerException(ResultCode.UNWILLING_TO_PERFORM, 'The directory has no password attribute');
+    }
+    if (oldPassword != null && !directory.checkPassword(entry.dn, oldPassword)) {
+      throw LdapServerException(ResultCode.INVALID_CREDENTIALS, 'Wrong old password');
+    }
+    if (self && !admin && oldPassword == null && directory.passwordAttributes.any(entry.hasAttribute)) {
+      throw LdapServerException(ResultCode.UNWILLING_TO_PERFORM, 'The old password is required');
+    }
+    Uint8List? generated;
+    if (newPassword == null) {
+      const chars = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      generated = utf8.encode(String.fromCharCodes(
+          List.generate(16, (_) => chars.codeUnitAt(server._random.nextInt(chars.length)))));
+      newPassword = generated;
+    }
+    directory.modify(entry.dn, [
+      Modification(Modification.REPLACE, directory.passwordAttributes.first, [Uint8List.fromList(newPassword)])
+    ]);
+    if (generated == null) return LdapOperationResult.success();
+    var value = ASN1Sequence()..add(ASN1OctetString(generated, tag: 0x80));
+    return LdapOperationResult(ResultCode.OK, responseValue: value.encodedBytes);
   }
 }

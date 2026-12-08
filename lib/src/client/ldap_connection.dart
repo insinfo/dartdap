@@ -1,5 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:asn1lib/asn1lib.dart';
 
 import '../control/control.dart';
 import '../core/core.dart';
@@ -126,7 +130,10 @@ class LdapConnection extends Ldap {
   // ldap port
   final int _port;
 
-  SecurityContext? _context;
+  final SecurityContext? _context;
+
+  // StartTLS was used: redo it on reconnect
+  bool _useStartTls = false;
 
   //----------------
   /// Indicates the protocol being used (LDAP over SSL or plain LDAP)
@@ -227,6 +234,7 @@ class LdapConnection extends Ldap {
         _bindDN = bindDN ?? DN(''),
         _password = password,
         _isSSL = ssl,
+        _context = context,
         _badCertHandler = badCertificateHandler {
     _cmgr = ConnectionManager(this, tlsSecurityContext: _context);
   }
@@ -241,6 +249,8 @@ class LdapConnection extends Ldap {
         _isSSL = c._isSSL,
         _lastBindRequest = c._lastBindRequest,
         _lastBindControls = c._lastBindControls,
+        _context = c._context,
+        _useStartTls = c._useStartTls,
         _badCertHandler = c._badCertHandler {
     _cmgr = ConnectionManager(this, tlsSecurityContext: _context);
   }
@@ -288,6 +298,7 @@ class LdapConnection extends Ldap {
     // force close of socket..
     await close();
     await open();
+    if (_useStartTls) await startTls();
     if (_lastBindRequest != null) {
       await _doBind(_lastBindRequest!, _lastBindControls);
     }
@@ -388,6 +399,89 @@ class LdapConnection extends Ldap {
       {List<Control> controls = const <Control>[]}) async {
     loggerConnection.fine('compare');
     return await _cmgr.process(CompareRequest(dn, attrName, attrValue), controls: controls);
+  }
+
+  //================================================================
+  // Extended operations, StartTLS, SASL EXTERNAL
+
+  /// StartTLS extended operation OID (RFC 4511 4.14).
+  static const startTlsOid = '1.3.6.1.4.1.1466.20037';
+
+  /// "Who am I?" extended operation OID (RFC 4532).
+  static const whoAmIOid = '1.3.6.1.4.1.4203.1.11.3';
+
+  /// Password Modify extended operation OID (RFC 3062).
+  static const passwordModifyOid = '1.3.6.1.4.1.4203.1.11.1';
+
+  /// True if the connection is encrypted: LDAPS ([isSSL]) or after
+  /// [startTls].
+  bool get isSecure => _cmgr.isSecure;
+
+  /// Sends an extended request ([requestName], optional raw
+  /// [requestValue]) and returns its result with the response name and
+  /// value. Errors throw the usual [LdapResultException]s.
+  Future<LdapExtendedResult> extendedOperation(String requestName,
+      {List<int>? requestValue, List<Control> controls = const <Control>[]}) {
+    loggerConnection.fine('extended: $requestName');
+    return _cmgr.processExtended(ExtendedRequest(requestName, requestValue), controls: controls);
+  }
+
+  /// Starts TLS on a plain connection (StartTLS, RFC 4511 4.14 / RFC 4513
+  /// 3). Call it after [open] and before [bind]; the server certificate is
+  /// checked with the `context` and `badCertificateHandler` given to the
+  /// constructor. [reconnect] repeats it.
+  ///
+  /// ```dart
+  /// var c = LdapConnection(host: 'dc01', port: 389, context: trusted);
+  /// await c.open();
+  /// await c.startTls();
+  /// await c.bind(dn: DN('CN=Ana,CN=Users,DC=corp,DC=example,DC=com'), password: '...');
+  /// ```
+  Future<LdapExtendedResult> startTls() async {
+    if (isSecure) throw LdapUsageException('TLS is already in use');
+    var r = await extendedOperation(startTlsOid);
+    await _cmgr.upgradeToTls();
+    _useStartTls = true;
+    return r;
+  }
+
+  /// "Who am I?" (RFC 4532): the authorization identity of the connection,
+  /// such as `dn:cn=admin,dc=example,dc=com` or `u:CORP\ana`, or an empty
+  /// string for an anonymous connection.
+  Future<String> whoAmI() async {
+    var r = await extendedOperation(whoAmIOid);
+    var v = r.responseValue;
+    return v == null ? '' : utf8.decode(v, allowMalformed: true);
+  }
+
+  /// Password Modify (RFC 3062): changes the password of [userIdentity]
+  /// (default: the bound user). Give [oldPassword] to prove the current
+  /// password. Without [newPassword] the server generates one, which is
+  /// returned (null otherwise).
+  Future<String?> passwordModify({String? userIdentity, String? oldPassword, String? newPassword}) async {
+    var value = ASN1Sequence();
+    if (userIdentity != null) value.add(ASN1OctetString(userIdentity, tag: 0x80));
+    if (oldPassword != null) value.add(ASN1OctetString(oldPassword, tag: 0x81));
+    if (newPassword != null) value.add(ASN1OctetString(newPassword, tag: 0x82));
+    var r = await extendedOperation(passwordModifyOid, requestValue: value.encodedBytes);
+    var v = r.responseValue;
+    if (v == null || v.isEmpty) return null;
+    var seq = ASN1Sequence.fromBytes(Uint8List.fromList(v));
+    for (var e in seq.elements) {
+      if (e.tag == 0x80) return utf8.decode(e.valueBytes());
+    }
+    return null;
+  }
+
+  /// SASL EXTERNAL bind (RFC 4422 appendix A): authenticates with the TLS
+  /// client certificate of the security context given to the constructor
+  /// (LDAPS or after [startTls]). [authorizationId] (e.g.
+  /// `dn:cn=ana,dc=example,dc=com`) asks for a specific identity.
+  Future<LdapResult> bindSaslExternal({String authorizationId = '', List<Control> controls = const <Control>[]}) {
+    loggerConnection.fine('bind: SASL EXTERNAL');
+    _bindDN = DN('');
+    _password = '';
+    return _doBind(SaslBindRequest(DN(''), 'EXTERNAL', utf8.encode(authorizationId)), controls);
   }
 
   // Abandon the request specified by messageId

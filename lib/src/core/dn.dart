@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:asn1lib/asn1lib.dart';
@@ -37,6 +38,18 @@ class DN {
 
   // Create a DN from an ASN1OctetString. This is used when decoding a DN from a search result
   DN.fromOctetString(ASN1OctetString t) : _asn1OctetString = t;
+
+  /// A name sent exactly as given, without parsing or escaping.
+  ///
+  /// Use it for DNs that are already escaped (RFC 4514) and for the bind
+  /// names that Active Directory accepts besides DNs: a user principal name
+  /// (`ana@corp.example.com`), a down-level logon name (`CORP\ana`) or an
+  /// extended DN (`<SID=S-1-5-21-...>`).
+  ///
+  /// ```dart
+  /// await connection.bind(dn: DN.raw(r'CORP\ana'), password: 'secret');
+  /// ```
+  DN.raw(String name) : _asn1OctetString = ASN1OctetString(utf8.encode(name));
 
   get isEmpty => _asn1OctetString.utf8StringValue.isEmpty;
 

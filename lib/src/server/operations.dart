@@ -20,8 +20,19 @@ class LdapClientContext {
   /// Unique id of the connection within the server.
   final int connectionId;
 
-  /// True if the connection uses TLS (an LDAPS listener).
-  final bool isSecure;
+  /// True if the connection uses TLS: an LDAPS listener or a completed
+  /// StartTLS ([startedTls]).
+  bool get isSecure => _isSecure;
+  bool _isSecure;
+
+  /// True if TLS was started with the StartTLS extended operation.
+  bool get startedTls => _startedTls;
+  bool _startedTls = false;
+
+  /// The client certificate of a TLS connection, when the server asked for
+  /// one ([LdapServer.requestClientCertificate]) and the client sent it.
+  X509Certificate? get peerCertificate => _peerCertificate;
+  X509Certificate? _peerCertificate;
 
   final InternetAddress remoteAddress;
   final int remotePort;
@@ -38,7 +49,8 @@ class LdapClientContext {
   String _bindDn = '';
 
   LdapClientContext(
-      this.connectionId, this.isSecure, this.remoteAddress, this.remotePort, this.localPort, this.server);
+      this.connectionId, bool isSecure, this.remoteAddress, this.remotePort, this.localPort, this.server)
+      : _isSecure = isSecure;
 
   /// The DN of the last successful bind ('' = anonymous).
   String get bindDn => _bindDn;
@@ -60,6 +72,13 @@ String _base(String attribute) {
 
 /// Sets the bind DN of a context (used by the server).
 void setContextBindDn(LdapClientContext c, String dn) => c._bindDn = dn;
+
+/// Marks a context as secure (used by the server after LDAPS / StartTLS).
+void setContextSecure(LdapClientContext c, {required bool startedTls, X509Certificate? peerCertificate}) {
+  c._isSecure = true;
+  c._startedTls = startedTls;
+  c._peerCertificate = peerCertificate;
+}
 
 /// The result of an operation (an LDAPResult). All fields are mutable so
 /// that result interceptors can change them.
@@ -110,6 +129,10 @@ abstract class LdapOperation {
   final List<Control> responseControls = [];
 
   LdapOperationResult? _response;
+
+  /// When the server started processing the request (search time limits
+  /// count from here).
+  final DateTime startTime = DateTime.now();
 
   LdapOperation(this.context, this.messageId, this.requestControls);
 

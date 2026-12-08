@@ -170,7 +170,8 @@ Schema buildActiveDirectorySchema() {
         names: [a.ldapDisplayName],
         syntax: a.ldapSyntax,
         singleValue: a.singleValued,
-        noUserModification: a.systemOnly || a.constructed,
+        // objectClass is systemOnly in AD, but clients give it on add
+        noUserModification: (a.systemOnly || a.constructed) && a.ldapDisplayName != 'objectClass',
         usage: a.constructed ? AttributeUsage.directoryOperation : AttributeUsage.userApplications));
   }
   for (var c in adClassData) {
@@ -182,11 +183,20 @@ Schema buildActiveDirectorySchema() {
         may: c.may));
   }
   // the system auxiliary classes of a structural class (and of its
-  // superclasses) are published as a DIT content rule
+  // superclasses and auxiliary classes) are published as a DIT content rule
   for (var c in adClassData.where((c) => c.kind == ObjectClassKind.structural)) {
     var aux = <String>{};
-    for (var s in schema.superclasses(c.ldapDisplayName)) {
-      aux.addAll(ActiveDirectorySchemaInfo.objectClass(s.name)?.auxiliaryClasses ?? const []);
+    var pending = [
+      for (var s in schema.superclasses(c.ldapDisplayName))
+        ...ActiveDirectorySchemaInfo.objectClass(s.name)?.auxiliaryClasses ?? const <String>[]
+    ];
+    // auxiliary classes of auxiliary classes (samDomain -> samDomainBase)
+    while (pending.isNotEmpty) {
+      var a = pending.removeLast();
+      if (!aux.add(a)) continue;
+      for (var s in schema.superclasses(a)) {
+        pending.addAll(ActiveDirectorySchemaInfo.objectClass(s.name)?.auxiliaryClasses ?? const []);
+      }
     }
     if (aux.isEmpty) continue;
     var must = <String>{};

@@ -69,6 +69,20 @@ import 'attribute.dart';
  */
 
 //===============================================================
+/// The result of an extended operation: the [LdapResult] fields plus the
+/// optional response name and value (RFC 4511 4.12).
+class LdapExtendedResult extends LdapResult {
+  /// The responseName (an OID), if the server sent one.
+  final String? responseName;
+
+  /// The raw responseValue, if the server sent one.
+  final List<int>? responseValue;
+
+  LdapExtendedResult(LdapResult result, this.responseName, this.responseValue)
+      : super(result.resultCode, result.matchedDN, result.diagnosticMessage, result.referralURLs);
+}
+
+//===============================================================
 /// Generic LDAP Result
 
 class LdapResult {
