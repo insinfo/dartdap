@@ -94,6 +94,9 @@ class LdapOperationResult {
   /// Extended response value (extended operations only).
   Uint8List? responseValue;
 
+  /// serverSaslCreds of a bind response (SASL / NTLM binds only).
+  Uint8List? serverSaslCredentials;
+
   LdapOperationResult(this.resultCode,
       {this.matchedDn = '',
       this.diagnosticMessage = '',
@@ -169,7 +172,8 @@ class BindOperation extends LdapOperation {
   /// The simple bind password.
   Uint8List password;
 
-  /// The SASL mechanism, or null for a simple bind.
+  /// The SASL mechanism, or null for a simple bind. NTLM binds use
+  /// `GSS-SPNEGO` (SASL) or `SICILY` (Microsoft's Sicily bind).
   final String? saslMechanism;
   final Uint8List? saslCredentials;
 

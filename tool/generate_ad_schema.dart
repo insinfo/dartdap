@@ -38,6 +38,8 @@ const selectedClasses = [
   'classSchema',
   'attributeSchema',
   'subSchema',
+  'msDS-PasswordSettings',
+  'msDS-PasswordSettingsContainer',
 ];
 
 List<Map<String, String>> readRecords(String path) {
@@ -133,7 +135,8 @@ void main(List<String> args) {
         'constructed: ${flags.contains('FLAG_ATTR_IS_CONSTRUCTED')}, '
         'rangeLower: ${r['rangeLower'] ?? 'null'}, rangeUpper: ${r['rangeUpper'] ?? 'null'}, '
         'linkId: ${r['linkID'] ?? 'null'}, omObjectClass: ${dartString(r['omObjectClass'])}, '
-        'schemaIdGuid: ${dartString(r['schemaIdGuid'])}),');
+        'schemaIdGuid: ${dartString(r['schemaIdGuid'])}'
+        '${r['attributeSecurityGuid'] == null ? '' : ', attributeSecurityGuid: ${dartString(r['attributeSecurityGuid'])}'}),');
   }
   b
     ..writeln('];')
@@ -163,7 +166,8 @@ void main(List<String> args) {
         'auxiliaryClasses: ${dartList(cls(['systemAuxiliaryClass', 'auxiliaryClass']))}, '
         'possibleSuperiors: ${dartList([...list(r['systemPossSuperiors']), ...list(r['possSuperiors'])])}, '
         'defaultObjectCategory: ${dartString(categoryCn)}, '
-        'schemaIdGuid: ${dartString(r['schemaIdGuid'])}),');
+        'schemaIdGuid: ${dartString(r['schemaIdGuid'])}'
+        '${r['defaultSecurityDescriptor'] == null ? '' : ', defaultSecurityDescriptor: ${dartString(r['defaultSecurityDescriptor'])}'}),');
   }
   b.writeln('];');
   var out = File('lib/src/server/schema/ad_schema_data.dart');

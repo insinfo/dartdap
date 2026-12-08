@@ -51,3 +51,27 @@ class SaslBindRequest extends BindRequest {
     return seq;
   }
 }
+
+/// A Microsoft "Sicily" bind request, used by Active Directory for NTLM
+/// (MS-ADTS 5.1.1.1.3): `sicilyPackageDiscovery [9]`, `sicilyNegotiate [10]`
+/// or `sicilyResponse [11]`, each carrying raw bytes.
+class SicilyBindRequest extends BindRequest {
+  /// The authentication choice tag (0x89, 0x8A or 0x8B).
+  final int choice;
+  final List<int> token;
+
+  static const int PACKAGE_DISCOVERY = 0x89;
+  static const int NEGOTIATE = 0x8A;
+  static const int RESPONSE = 0x8B;
+
+  SicilyBindRequest(DN bindDN, this.choice, this.token) : super(bindDN, '');
+
+  @override
+  ASN1Object toASN1() {
+    var seq = _startSequence();
+    seq.add(ASN1Integer.fromInt(3));
+    seq.add(_bindDN.octetString);
+    seq.add(ASN1OctetString(Uint8List.fromList(token), tag: choice));
+    return seq;
+  }
+}

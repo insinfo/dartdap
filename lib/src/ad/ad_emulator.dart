@@ -7,17 +7,22 @@ import 'package:asn1lib/asn1lib.dart';
 
 import '../control/control.dart';
 import '../core/core.dart';
+import '../server/directory_backend.dart';
 import '../server/directory_plugin.dart';
 import '../server/distinguished_name.dart';
 import '../server/in_memory_directory.dart';
 import '../server/ldap_entry.dart';
 import '../server/ldap_server.dart';
+import '../server/ntlm_authenticator.dart';
 import '../server/operations.dart';
 import '../server/schema/ad_schema.dart';
 import '../server/schema/schema.dart';
 import '../server/server_exception.dart';
+import 'ad_access.dart';
 import 'ad_errors.dart';
 import 'ad_types.dart';
+import 'sddl.dart';
+import 'security_descriptor.dart';
 import 'password_policy.dart';
 
 /// Well known relative ids of a domain.
@@ -137,6 +142,32 @@ class ActiveDirectoryEmulator {
   /// The directory holding the domain.
   late final InMemoryDirectory directory;
 
+  /// Evaluates `nTSecurityDescriptor` (see [AdAccessEvaluator]).
+  late final AdAccessEvaluator access = AdAccessEvaluator(directory);
+
+  /// Reads / writes the SDDL form of security descriptors with this
+  /// domain's SID (for aliases DA, DU, ...).
+  late final Sddl sddl = Sddl(domainSid: domainSid.toString());
+
+  /// When true, writes (and reads, through the interceptor) are also
+  /// checked against `nTSecurityDescriptor` (see [grant]); off by default,
+  /// so the simple admin / self model of [enforceAccessControl] applies
+  /// alone. Turning it on makes delegation through ACEs effective.
+  bool enforceSecurityDescriptors;
+
+  /// NTLM authentication for attached servers (see [NtlmAuthenticator]):
+  /// enabled by default, validating against the stored NT hash
+  /// (`unicodePwd`). Set to null to refuse NTLM binds.
+  NtlmAuthenticator? ntlm;
+
+  /// How long a deleted object stays as a tombstone before it can be
+  /// garbage collected ([collectTombstones]); 180 days on a real domain.
+  Duration tombstoneLifetime;
+
+  // objectGUID (hex) -> the member DNs the object had when deleted, for
+  // restore
+  final Map<String, List<String>> _tombstoneMembers = {};
+
   /// The server interceptor (see [attach]).
   late final ActiveDirectoryInterceptor interceptor = ActiveDirectoryInterceptor(this);
 
@@ -181,6 +212,10 @@ class ActiveDirectoryEmulator {
     this.maxValRange = 1500,
     this.workstationName = 'DARTDAP',
     this.functionalLevel = 7,
+    this.enforceSecurityDescriptors = false,
+    this.tombstoneLifetime = const Duration(days: 180),
+    bool ntlm = true,
+    DirectoryBackend? backend,
     DateTime Function()? clock,
     Random? random,
   })  : netbiosName = (netbiosName ?? domain.split('.').first).toUpperCase(),
@@ -193,15 +228,24 @@ class ActiveDirectoryEmulator {
         selfWritableAttributes = (selfWritableAttributes ?? _defaultSelfWritable).map((a) => a.toLowerCase()).toSet(),
         clock = clock ?? DateTime.now,
         _random = random ?? Random.secure() {
+    if (ntlm) {
+      this.ntlm = NtlmAuthenticator(
+          netbiosDomain: this.netbiosName, dnsDomain: domain, netbiosComputer: dcName, dnsComputer: '$dcName.$domain');
+    }
     directory = InMemoryDirectory(
       baseDns: [domainDn, configurationDn, schemaDn],
       schema: Schema.activeDirectory(),
       passwordAttributes: const [],
       generateOperationalAttributes: false,
       subschemaSubentryDn: 'CN=Aggregate,$schemaDn',
+      backend: backend,
     );
     _configureDirectory();
-    if (seed) {
+    var loaded = directory.entryCount > 0;
+    if (loaded) {
+      _restoreCounters();
+    }
+    if (seed && !loaded) {
       seedDomain(administratorPassword: administratorPassword, publishSchema: publishSchema);
       for (var ou in organizationalUnits) {
         addOrganizationalUnit(ou);
@@ -221,6 +265,11 @@ class ActiveDirectoryEmulator {
   void _configureDirectory() {
     var d = directory;
     d.plugins.add(_AdPlugin(this));
+    // indexes: the emulator looks accounts up by these on every add, bind
+    // and uniqueness check
+    d.addIndex('sAMAccountName');
+    d.addIndex('userPrincipalName');
+    d.addIndex('objectSid');
     d.addLinkedAttribute('member', 'memberOf');
     d.addLinkedAttribute('manager', 'directReports');
     d.addLinkedAttribute('managedBy', 'managedObjects');
@@ -257,6 +306,11 @@ class ActiveDirectoryEmulator {
     d.addVirtualAttribute(VirtualAttribute('msDS-PrincipalName', (d, e) {
       var sam = e.getString('sAMAccountName');
       return sam == null ? null : ['$netbiosName\\$sam'];
+    }));
+    d.addVirtualAttribute(VirtualAttribute('msDS-ResultantPSO', (d, e) {
+      if (!e.hasObjectClass('user')) return null;
+      var pso = resultantPso(e.dn);
+      return pso == null ? null : [pso.dn];
     }));
     d.rootDseAttributes.addAll(_rootDse());
   }
@@ -328,7 +382,50 @@ class ActiveDirectoryEmulator {
     // Active Directory has StartTLS and "Who am I?", not Password Modify
     server.supportedExtensions.remove(LdapServer.passwordModifyOid);
     directory.rootDseAttributes['supportedExtension'] = server.supportedExtensions.toList();
+    if (ntlm != null) {
+      ntlm!.resolver ??= (context, ntlmDomain, user) {
+        var qualified = user.contains('\\') || user.contains('@') ? user : '$ntlmDomain\\$user';
+        var account = findAccount(qualified) ?? findAccount(user);
+        if (account == null) return null;
+        var hash = account.getBytes('unicodePwd');
+        return hash == null || hash.length != 16 ? null : NtlmAccount(account.dn, hash);
+      };
+      ntlm!.onResult ??= (context, account, success) {
+        if (account == null) return;
+        var entry = directory.getEntryRef(account.dn);
+        if (entry == null) return;
+        if (success) {
+          try {
+            directory.modify(entry.dn, [
+              Modification.replace('badPwdCount', ['0']),
+              Modification.replace('lastLogon', ['${fileTimeNow()}']),
+            ]);
+          } on Object {
+            // best effort
+          }
+        } else {
+          interceptor._badPassword(entry);
+        }
+      };
+      server.ntlm = ntlm;
+    }
     _servers.add(server);
+  }
+
+  /// Restores the USN / RID counters from a directory loaded from a
+  /// backend (so new objects do not reuse identifiers).
+  void _restoreCounters() {
+    var domainEntry = directory.getEntryRef(domainDn);
+    var next = int.tryParse(domainEntry?.getString('nextRid') ?? '');
+    if (next != null && next > _nextRid) _nextRid = next;
+    for (var base in directory.baseDns) {
+      for (var e in directory.search(base.toString(), attributes: const ['uSNChanged', 'uSNCreated'])) {
+        for (var a in const ['uSNChanged', 'uSNCreated']) {
+          var v = int.tryParse(e.getString(a) ?? '');
+          if (v != null && v > _usn) _usn = v;
+        }
+      }
+    }
   }
 
   final List<LdapServer> _servers = [];
@@ -429,7 +526,12 @@ class ActiveDirectoryEmulator {
 
   LdapEntry? _findBy(String attribute, String value) {
     var found = directory.search(domainDn,
-        filter: Filter.equals(attribute, ASN1OctetString(value)), attributes: const ['1.1'], sizeLimit: 1);
+        filter: Filter.and([
+          Filter.equals(attribute, ASN1OctetString(value)),
+          Filter.not(Filter.equals('isDeleted', ASN1OctetString('TRUE'))),
+        ]),
+        attributes: const ['1.1'],
+        sizeLimit: 1);
     return found.isEmpty ? null : directory.getEntryRef(found.first.dn);
   }
 
@@ -533,6 +635,24 @@ class ActiveDirectoryEmulator {
       'S-1-5-32-544',
     };
     return tokenGroups(dn).any((s) => admins.contains(s.toString()));
+  }
+
+  /// The access token of the user bound as [bindDn] for a check against
+  /// the object [targetDn]: the user SID, its [tokenGroups], Everyone and
+  /// Authenticated Users (and Principal Self when the target is the user).
+  AdToken buildToken(String bindDn, {String? targetDn}) {
+    var sids = <Sid>[];
+    var isSelf = false;
+    if (bindDn.isNotEmpty) {
+      var e = directory.getEntryRef(bindDn);
+      var sid = e?.getBytes('objectSid');
+      if (sid != null) sids.add(Sid.fromBytes(sid));
+      sids.addAll(tokenGroups(bindDn));
+      sids.add(Sid.parse('S-1-5-11')); // Authenticated Users
+      isSelf = targetDn != null && DistinguishedName.equal(bindDn, targetDn);
+    }
+    sids.add(Sid.parse('S-1-1-0')); // Everyone
+    return AdToken(sids, isSelf: isSelf);
   }
 
   /// Checks [password] against the stored NT hash of [entry].
@@ -826,10 +946,59 @@ class ActiveDirectoryEmulator {
     members('CN=Users,$builtin', ['CN=Domain Users,$users']);
     members('CN=Guests,$builtin', ['CN=Guest,$users', 'CN=Domain Guests,$users']);
 
+    // the Deleted Objects container (tombstones) and the Password Settings
+    // Container (PSOs)
+    _ensureDeletedObjects();
+    d.add(LdapEntry('CN=Password Settings Container,CN=System,$domainDn', {
+      'objectClass': 'msDS-PasswordSettingsContainer',
+      'cn': 'Password Settings Container',
+      ...critical,
+    }));
+
     // configuration and schema partitions
     d.add(LdapEntry(configurationDn, {'objectClass': 'configuration', 'cn': 'Configuration'}));
     d.add(LdapEntry(schemaDn, {'objectClass': 'dMD', 'cn': 'Schema', 'objectVersion': '87'}));
     if (publishSchema) _publishSchema();
+  }
+
+  /// The binary security descriptor given to a new object of [className],
+  /// from the schema `defaultSecurityDescriptor` (SDDL) with [owner]
+  /// (default Domain Admins). Falls back to a permissive descriptor.
+  Uint8List defaultSecurityDescriptorFor(String className, {Sid? owner}) {
+    var ddl = ActiveDirectorySchemaInfo.objectClass(className)?.defaultSecurityDescriptor;
+    SecurityDescriptor sd;
+    if (ddl != null) {
+      try {
+        sd = sddl.parse(ddl);
+      } on Object {
+        sd = _fallbackSd();
+      }
+    } else {
+      sd = _fallbackSd();
+    }
+    sd.owner ??= owner ?? domainSid.withRid(WellKnownRid.domainAdmins);
+    sd.group ??= domainSid.withRid(WellKnownRid.domainAdmins);
+    return sd.toBytes();
+  }
+
+  SecurityDescriptor _fallbackSd() => sddl.parse(
+      'D:(A;CI;RPWPCRCCDCLCLORCWOWDSDDTSW;;;DA)(A;CI;RPWPCRCCDCLCLORCWOWDSDDTSW;;;SY)(A;CI;RPLCLORC;;;AU)');
+
+  /// The DN of the Deleted Objects container.
+  String get deletedObjectsDn => 'CN=Deleted Objects,$domainDn';
+
+  /// The DN of the Password Settings Container.
+  String get passwordSettingsContainerDn => 'CN=Password Settings Container,CN=System,$domainDn';
+
+  void _ensureDeletedObjects() {
+    if (directory.entryExists(deletedObjectsDn)) return;
+    directory.add(LdapEntry(deletedObjectsDn, {
+      'objectClass': ['top', 'container'],
+      'cn': 'Deleted Objects',
+      'isCriticalSystemObject': 'TRUE',
+      'showInAdvancedViewOnly': 'TRUE',
+      'systemFlags': '-1946157056',
+    }));
   }
 
   void _publishSchema() {
@@ -867,6 +1036,225 @@ class ActiveDirectoryEmulator {
         if (a.schemaIdGuid != null) 'schemaIDGUID': AdGuid.parse(a.schemaIdGuid!),
       }));
     }
+  }
+
+  // ---------------------------------------------------------------- tombstones
+
+  /// Control OID that includes deleted objects (tombstones) in a search
+  /// (LDAP_SERVER_SHOW_DELETED_OID).
+  static const showDeletedControl = '1.2.840.113556.1.4.417';
+
+  /// Control OID that includes recycled objects
+  /// (LDAP_SERVER_SHOW_RECYCLED_OID).
+  static const showRecycledControl = '1.2.840.113556.1.4.2064';
+
+  /// Soft-deletes [dn]: moves the object to [deletedObjectsDn] with an RDN
+  /// `<name>\\0ADEL:<objectGUID>`, sets `isDeleted` TRUE, records
+  /// `lastKnownParent` and `msDS-LastKnownRDN`, drops its references and
+  /// most attributes (the memberships are remembered for [restoreDeletedObject]).
+  /// Returns the tombstone DN.
+  String tombstone(String dn) {
+    _ensureDeletedObjects();
+    var entry = directory.getEntryRef(dn);
+    if (entry == null) throw AdErrors.noSuchObject(_AdPlugin._bestMatch(directory, dn));
+    if (entry.getString('isDeleted')?.toUpperCase() == 'TRUE') return entry.dn;
+    var guid = entry.getBytes('objectGUID');
+    var guidString = guid == null ? AdGuid.format(AdGuid.random(_random)) : AdGuid.format(guid);
+    var parent = entry.parsedDn.parent?.toString() ?? domainDn;
+    var rdnValue = entry.parsedDn.rdn.components.first.value;
+    var rdnType = entry.parsedDn.rdn.components.first.type;
+    // the groups that have this object as a member, to clear now and to
+    // restore later
+    var groups = directory.referencingEntries('member', entry.dn);
+    _tombstoneMembers[guidString.toLowerCase()] = groups;
+    // record the metadata on the live entry first, then rename it under
+    // Deleted Objects (the rename keeps the subtree, but tombstoned objects
+    // are expected to be leaves)
+    directory.modify(entry.dn, [
+      Modification.replace('isDeleted', ['TRUE']),
+      Modification.replace('lastKnownParent', [parent]),
+      Modification.replace('msDS-LastKnownRDN', [rdnValue]),
+      if (entry.hasAttribute('member')) Modification.replace('member', <String>[]),
+    ]);
+    var newRdn = '$rdnType=${escapeDnValue('$rdnValue\nDEL:$guidString')}';
+    var tombstoneDn = directory.modifyDn(entry.dn, newRdn, deleteOldRdn: true, newSuperior: deletedObjectsDn);
+    // a deleted object is removed from the groups it belonged to
+    for (var g in groups) {
+      try {
+        directory.modify(g, [Modification.delete('member', [tombstoneDn])]);
+      } on LdapServerException {
+        // the group may have gone or already not reference it
+      }
+    }
+    return tombstoneDn;
+  }
+
+  /// Restores a tombstone: clears `isDeleted` and moves it back to
+  /// [newParent] (default: its `lastKnownParent`) with [newRdn] (default:
+  /// its `msDS-LastKnownRDN`). Memberships recorded at deletion are
+  /// restored where the groups still exist. Returns the restored DN.
+  String restoreDeletedObject(String deletedDn, {String? newParent, String? newRdn}) {
+    var entry = directory.getEntryRef(deletedDn);
+    if (entry == null || entry.getString('isDeleted')?.toUpperCase() != 'TRUE') {
+      throw AdErrors.noSuchObject(_AdPlugin._bestMatch(directory, deletedDn));
+    }
+    var parent = newParent ?? entry.getString('lastKnownParent');
+    if (parent == null || !directory.entryExists(parent)) throw AdErrors.unwilling(0x20B); // cannot find parent
+    var rdnValue = newRdn ?? entry.getString('msDS-LastKnownRDN') ?? entry.parsedDn.rdn.components.first.value;
+    var rdnType = entry.parsedDn.rdn.components.first.type;
+    directory.modify(entry.dn, [
+      Modification.replace('isDeleted', <String>[]),
+      Modification.replace('lastKnownParent', <String>[]),
+      Modification.replace('msDS-LastKnownRDN', <String>[]),
+    ]);
+    var restoredRdn = '$rdnType=${escapeDnValue(rdnValue)}';
+    var dn = directory.modifyDn(entry.dn, restoredRdn, deleteOldRdn: true, newSuperior: parent);
+    var guid = entry.getBytes('objectGUID');
+    var groups = guid == null ? null : _tombstoneMembers.remove(AdGuid.format(guid).toLowerCase());
+    if (groups != null) {
+      for (var g in groups) {
+        if (!directory.entryExists(g)) continue;
+        try {
+          directory.modify(g, [Modification.add('member', [dn])]);
+        } on LdapServerException {
+          // already a member
+        }
+      }
+    }
+    return dn;
+  }
+
+  /// Permanently removes tombstones older than [tombstoneLifetime] (by
+  /// `whenChanged`). Returns how many were removed.
+  int collectTombstones() {
+    if (!directory.entryExists(deletedObjectsDn)) return 0;
+    var deadline = fileTimeNow() - tombstoneLifetime.inMicroseconds * 10;
+    var removed = 0;
+    for (var e in directory.search(deletedObjectsDn, filter: Filter.equals('isDeleted', ASN1OctetString('TRUE')))) {
+      var changed = _parseWhen(e.getString('whenChanged'));
+      if (changed != null && changed < deadline) {
+        directory.delete(e.dn);
+        removed++;
+      }
+    }
+    return removed;
+  }
+
+  static int? _parseWhen(String? when) {
+    if (when == null) return null;
+    var m = RegExp(r'^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})').firstMatch(when);
+    if (m == null) return null;
+    var t = DateTime.utc(int.parse(m[1]!), int.parse(m[2]!), int.parse(m[3]!), int.parse(m[4]!), int.parse(m[5]!),
+        int.parse(m[6]!));
+    return FileTime.fromDateTime(t);
+  }
+
+  // ---------------------------------------------------------------- PSO
+
+  /// Adds a Password Settings Object (`msDS-PasswordSettings`) named [cn]
+  /// in the Password Settings Container, applied to [appliesTo] (user or
+  /// group DNs) with [precedence] (lower wins). Returns its DN.
+  String addPasswordSettings(String cn, ActiveDirectoryPasswordPolicy policy,
+      {required int precedence, List<String> appliesTo = const []}) {
+    var dn = 'CN=${escapeDnValue(cn)},$passwordSettingsContainerDn';
+    directory.add(LdapEntry(dn, {
+      'objectClass': 'msDS-PasswordSettings',
+      'cn': cn,
+      ...policy.toPsoAttributes(precedence: precedence),
+      if (appliesTo.isNotEmpty) 'msDS-PSOAppliesTo': appliesTo,
+    }));
+    return dn;
+  }
+
+  /// The password policy that applies to [dn] (MS-ADTS 3.1.1.5.3.2): the
+  /// PSOs linked to the user directly, else the PSOs of the global /
+  /// universal groups it belongs to; the one with the lowest
+  /// `msDS-PasswordSettingsPrecedence` wins (ties: lowest `objectGUID`).
+  /// Falls back to the domain policy.
+  ActiveDirectoryPasswordPolicy passwordPolicyFor(String dn) {
+    var pso = resultantPso(dn);
+    return pso == null ? passwordPolicy : ActiveDirectoryPasswordPolicy.fromPso(pso);
+  }
+
+  /// The resultant PSO entry for [dn] (see [passwordPolicyFor]), or null.
+  LdapEntry? resultantPso(String dn) {
+    var entry = directory.getEntryRef(dn);
+    if (entry == null) return null;
+    LdapEntry? pick(List<String> psoDns) {
+      LdapEntry? best;
+      int? bestPrec;
+      for (var p in psoDns) {
+        var pso = directory.getEntryRef(p);
+        if (pso == null || pso.getString('isDeleted')?.toUpperCase() == 'TRUE') continue;
+        var prec = int.tryParse(pso.getString('msDS-PasswordSettingsPrecedence') ?? '') ?? 0x7fffffff;
+        if (bestPrec == null || prec < bestPrec || (prec == bestPrec && _guidLess(pso, best))) {
+          best = pso;
+          bestPrec = prec;
+        }
+      }
+      return best;
+    }
+
+    var direct = directory.referencingEntries('msDS-PSOAppliesTo', entry.dn);
+    var fromUser = pick(direct);
+    if (fromUser != null) return fromUser;
+    var groupPsos = <String>[];
+    var e = directory.getEntryRef(entry.dn)!;
+    var groups = <String>[...directory.referencingEntries('member', e.dn)];
+    var seen = <String>{};
+    while (groups.isNotEmpty) {
+      var g = directory.getEntryRef(groups.removeLast());
+      if (g == null || !seen.add(g.parsedDn.normalized)) continue;
+      groupPsos.addAll(directory.referencingEntries('msDS-PSOAppliesTo', g.dn));
+      groups.addAll(directory.referencingEntries('member', g.dn));
+    }
+    return pick(groupPsos);
+  }
+
+  static bool _guidLess(LdapEntry a, LdapEntry? b) {
+    if (b == null) return true;
+    var ga = a.getBytes('objectGUID');
+    var gb = b.getBytes('objectGUID');
+    if (ga == null || gb == null) return false;
+    for (var i = 0; i < ga.length && i < gb.length; i++) {
+      if (ga[i] != gb[i]) return ga[i] < gb[i];
+    }
+    return false;
+  }
+
+  // ---------------------------------------------------------------- delegation
+
+  /// Adds an allow ACE to the `nTSecurityDescriptor` of [dn], delegating
+  /// [rights] (an [AccessMask]) to [trustee] (a SID or an SDDL alias such
+  /// as a group DN resolved to its SID). With [objectType] (an attribute
+  /// name, a property set or an extended right GUID) the grant is limited
+  /// to that object; [inheritToChildren] makes it inheritable by the
+  /// descendants. Turning on [enforceSecurityDescriptors] makes such
+  /// grants effective. Returns the new SDDL of the object.
+  String grant(String dn, int rights, {required String trustee, String? objectType, bool inheritToChildren = true}) {
+    var entry = directory.getEntryRef(dn);
+    if (entry == null) throw AdErrors.noSuchObject(_AdPlugin._bestMatch(directory, dn));
+    var sd = access.securityDescriptorOf(entry) ?? SecurityDescriptor(dacl: <Ace>[]);
+    sd.dacl ??= <Ace>[];
+    Sid sid;
+    if (trustee.contains('=')) {
+      var te = directory.getEntryRef(resolveDn(trustee));
+      var raw = te?.getBytes('objectSid');
+      if (raw == null) throw AdErrors.noSuchObject('');
+      sid = Sid.fromBytes(raw);
+    } else {
+      sid = sddl.resolveSid(trustee);
+    }
+    Uint8List? guid;
+    if (objectType != null) {
+      guid = access.attributeGuid(objectType) ??
+          (RegExp(r'^[0-9a-fA-F-]{36}$').hasMatch(objectType) ? AdGuid.parse(objectType) : null);
+    }
+    var flags = inheritToChildren ? AceFlags.containerInherit : 0;
+    sd.dacl!.add(Ace(guid == null ? AceType.accessAllowed : AceType.accessAllowedObject, flags, rights, sid,
+        objectType: guid));
+    directory.modify(dn, [Modification.replace('nTSecurityDescriptor', [sd.toBytes()])]);
+    return sddl.format(sd);
   }
 
   String _randomPassword() => String.fromCharCodes(List.generate(32, (_) => 33 + _random.nextInt(94)));
@@ -913,7 +1301,13 @@ class _AdPlugin extends DirectoryPlugin {
     if (!e.hasAttribute('objectGUID')) e.setAttribute('objectGUID', AdGuid.random(ad._random));
     var isNcHead = d.baseDns.any((b) => b == e.parsedDn);
     e.setAttribute('instanceType', isNcHead ? (e.parsedDn == d.baseDns.first ? '5' : '13') : '4');
-    if (!e.hasAttribute('nTSecurityDescriptor')) e.setAttribute('nTSecurityDescriptor', _defaultSecurityDescriptor);
+    if (!e.hasAttribute('nTSecurityDescriptor')) {
+      e.setAttribute(
+          'nTSecurityDescriptor',
+          ad.enforceSecurityDescriptors && structural != null
+              ? ad.defaultSecurityDescriptorFor(structural.name)
+              : _defaultSecurityDescriptor);
+    }
     if (!e.hasAttribute('objectCategory') && structural != null) {
       var cat = ad.objectCategoryOf(structural.name);
       if (cat != null) e.setAttribute('objectCategory', cat);
@@ -1239,6 +1633,13 @@ class ActiveDirectoryInterceptor extends LdapServerInterceptor {
   void processSearchRequest(SearchOperation op) {
     op.baseDn = ad.resolveDn(op.baseDn);
     op.filter = _rewrite(op.filter);
+    // hide tombstones unless the Show Deleted control (or Show Recycled) is
+    // present, as a domain controller does
+    var showDeleted = op.requestControls.any((c) =>
+        c.oid == ActiveDirectoryEmulator.showDeletedControl || c.oid == ActiveDirectoryEmulator.showRecycledControl);
+    if (!showDeleted) {
+      op.filter = Filter.and([op.filter, Filter.not(Filter.equals('isDeleted', ASN1OctetString('TRUE')))]);
+    }
   }
 
   Filter _rewrite(Filter f) {
@@ -1352,8 +1753,23 @@ class ActiveDirectoryInterceptor extends LdapServerInterceptor {
 
   @override
   void processAddRequest(AddOperation op) {
-    _requireAdmin(op);
     op.entry.dn = ad.resolveDn(op.entry.dn);
+    if (ad.enforceAccessControl && !_isAdmin(op)) {
+      var parentDn = DistinguishedName.parse(op.entry.dn).parent?.toString();
+      var parent = parentDn == null ? null : _d.getEntryRef(parentDn);
+      if (ad.enforceSecurityDescriptors && parent != null) {
+        var className = _d.schema?.structuralClass(op.entry.getStrings('objectClass'))?.name;
+        _checkSd(op, parent, AccessMask.createChild, objectType: className == null ? null : ad.access.classGuid(className));
+        // the creator owns the new object
+        var creator = _d.getEntryRef(op.context.bindDn)?.getBytes('objectSid');
+        if (creator != null && !op.entry.hasAttribute('nTSecurityDescriptor') && className != null) {
+          op.entry.setAttribute(
+              'nTSecurityDescriptor', ad.defaultSecurityDescriptorFor(className, owner: Sid.fromBytes(creator)));
+        }
+      } else {
+        throw AdErrors.accessDenied();
+      }
+    }
     var pwd = op.entry.get('unicodePwd') ?? (ad.userPasswordIsPassword ? op.entry.get('userPassword') : null);
     if (pwd != null) {
       _requireSecure(op);
@@ -1393,6 +1809,27 @@ class ActiveDirectoryInterceptor extends LdapServerInterceptor {
     if (target == null) throw AdErrors.noSuchObject(_AdPlugin._bestMatch(_d, op.dn));
     var admin = _isAdmin(op);
     var self = op.context.isAuthenticated && DistinguishedName.equal(op.context.bindDn, target.dn);
+    // restore: a modify with the Show Deleted control that clears isDeleted
+    var showDeleted = op.requestControls.any((c) =>
+        c.oid == ActiveDirectoryEmulator.showDeletedControl || c.oid == ActiveDirectoryEmulator.showRecycledControl);
+    if (showDeleted && target.getString('isDeleted')?.toUpperCase() == 'TRUE') {
+      _requireAdmin(op);
+      var clearsDeleted = op.modifications.any(
+          (m) => m.attributeName.toLowerCase() == 'isdeleted' && m.operation == Modification.DELETE);
+      if (clearsDeleted) {
+        String? newDn;
+        for (var m in op.modifications) {
+          if (m.attributeName.toLowerCase() == 'distinguishedname' && m.values.isNotEmpty) {
+            newDn = utf8.decode(ldapValueBytes(m.values.first as Object), allowMalformed: true);
+          }
+        }
+        var parent = newDn == null ? null : DistinguishedName.parse(newDn).parent?.toString();
+        var rdn = newDn == null ? null : DistinguishedName.parse(newDn).rdn.components.first.value;
+        ad.restoreDeletedObject(target.dn, newParent: parent, newRdn: rdn);
+        op.respond(LdapOperationResult.success());
+        return;
+      }
+    }
     bool isPassword(Modification m) {
       var n = m.attributeName.toLowerCase();
       return n == 'unicodepwd' || (ad.userPasswordIsPassword && n == 'userpassword');
@@ -1401,8 +1838,23 @@ class ActiveDirectoryInterceptor extends LdapServerInterceptor {
     var passwordMods = op.modifications.where(isPassword).toList();
     var others = op.modifications.where((m) => !isPassword(m)).toList();
     if (ad.enforceAccessControl && !admin) {
-      var allowed = self && others.every((m) => ad.selfWritableAttributes.contains(m.attributeName.toLowerCase()));
-      if (!allowed) throw AdErrors.accessDenied();
+      var selfAllowed = self && others.every((m) => ad.selfWritableAttributes.contains(m.attributeName.toLowerCase()));
+      if (!selfAllowed) {
+        if (ad.enforceSecurityDescriptors) {
+          // writes allowed by the DACL (per attribute / property set)
+          for (var m in others) {
+            _checkSd(op, target, AccessMask.writeProp,
+                objectType: ad.access.attributeGuid(m.attributeName),
+                propertySets: _propertySets(m.attributeName));
+          }
+          // password changes need the change-password extended right
+          if (passwordMods.isNotEmpty) {
+            _checkSd(op, target, AccessMask.controlAccess, objectType: AdExtendedRights.changePassword);
+          }
+        } else {
+          throw AdErrors.accessDenied();
+        }
+      }
     }
     var out = <Modification>[...others];
     if (passwordMods.isNotEmpty) {
@@ -1419,6 +1871,11 @@ class ActiveDirectoryInterceptor extends LdapServerInterceptor {
       if (n == 'member') _checkMembership(target, m);
     }
     op.modifications = out;
+  }
+
+  List<Uint8List>? _propertySets(String attribute) {
+    var g = ad.access.attributePropertySet(attribute);
+    return g == null ? null : [g];
   }
 
   void _checkMembership(LdapEntry group, Modification m) {
@@ -1507,6 +1964,30 @@ class ActiveDirectoryInterceptor extends LdapServerInterceptor {
   void processDeleteRequest(DeleteOperation op) {
     _requireAdmin(op);
     op.dn = ad.resolveDn(op.dn);
+    var target = _d.getEntryRef(op.dn);
+    if (target == null) throw AdErrors.noSuchObject(_AdPlugin._bestMatch(_d, op.dn));
+    if (ad.enforceSecurityDescriptors && !_isAdmin(op)) {
+      _checkSd(op, target, AccessMask.delete);
+    }
+    var treeDelete = op.requestControls.any((c) => c.oid == LdapServer.treeDeleteOid);
+    var deleted = target.getString('isDeleted')?.toUpperCase() == 'TRUE';
+    // soft-delete leaf objects of the domain partition into Deleted Objects;
+    // a tree delete, a recycle of a tombstone or non-domain partitions use a
+    // hard delete
+    var inDomain = target.parsedDn.isDescendantOf(DistinguishedName.parse(ad.domainDn));
+    var isContainerCritical = target.getString('isCriticalSystemObject') == 'TRUE';
+    if (!treeDelete && !deleted && inDomain && !isContainerCritical && _d.childCount(target.dn) == 0) {
+      ad.tombstone(target.dn);
+      op.respond(LdapOperationResult.success());
+    }
+  }
+
+  // nTSecurityDescriptor check for the current operation
+  void _checkSd(LdapOperation op, LdapEntry target, int rights, {Uint8List? objectType, List<Uint8List>? propertySets}) {
+    var token = ad.buildToken(op.context.bindDn, targetDn: target.dn);
+    if (!ad.access.isGranted(token, target, rights, objectType: objectType, propertySets: propertySets)) {
+      throw AdErrors.accessDenied();
+    }
   }
 
   @override

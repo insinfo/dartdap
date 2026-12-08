@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -6,6 +7,7 @@ import '../core/ldap_result.dart';
 import '../core/modification.dart';
 import '../core/query_parser.dart';
 import '../core/search_scope.dart';
+import 'directory_backend.dart';
 import 'directory_plugin.dart';
 import 'distinguished_name.dart';
 import 'filter_evaluator.dart';
@@ -40,6 +42,14 @@ import 'server_exception.dart';
 ///   [addVirtualAttribute] (computed attributes), [addLinkedAttribute]
 ///   (back links such as `memberOf`, kept consistent automatically) and
 ///   [referentialIntegrityAttributes] (DN values updated on rename / delete).
+/// * Every write is atomic: when it fails (a plugin, the schema or the
+///   [backend] refuses it) nothing is changed. [transaction] groups several
+///   writes into one atomic unit.
+/// * Persistence: a [backend] ([FileDirectoryBackend]) makes writes durable;
+///   reads are always served from memory.
+/// * Indexes: [addIndex] keeps equality, presence and substring indexes of
+///   an attribute, used by [search] to avoid scanning all entries. Base and
+///   one level searches always use the DN indexes.
 class InMemoryDirectory {
   /// The naming contexts (suffixes) held by this directory.
   final List<DistinguishedName> baseDns;
@@ -83,8 +93,22 @@ class InMemoryDirectory {
   // normalized DN -> entry, in insertion order
   final Map<String, LdapEntry> _entries = {};
 
-  // normalized DN -> number of children
-  final Map<String, int> _childCount = {};
+  // normalized DN -> normalized DNs of the children, in insertion order
+  final Map<String, LinkedHashSet<String>> _children = {};
+
+  // normalized DN -> insertion sequence (orders index based results)
+  final Map<String, int> _seq = {};
+  int _nextSeq = 0;
+
+  // attribute (lower) -> index
+  final Map<String, _AttributeIndex> _indexes = {};
+
+  // open transaction: normalized DN -> state before it (null = absent)
+  Map<String, LdapEntry?>? _undo;
+  int _transactionDepth = 0;
+
+  /// Where the entries are persisted (see [DirectoryBackend]).
+  final DirectoryBackend backend;
 
   /// Hooks called on every write (see [DirectoryPlugin]), in order.
   final List<DirectoryPlugin> plugins = [];
@@ -145,11 +169,16 @@ class InMemoryDirectory {
     Schema? schema,
     this.enforceSchema = true,
     this.subschemaSubentryDn = 'cn=Subschema',
-  })  : baseDns = baseDns.map(DistinguishedName.parse).toList(),
+    DirectoryBackend? backend,
+  })  : backend = backend ?? const MemoryDirectoryBackend(),
+        baseDns = baseDns.map(DistinguishedName.parse).toList(),
         caseExactAttributes = caseExactAttributes.map((e) => e.toLowerCase()).toSet(),
         dnAttributes = dnAttributes.map((e) => e.toLowerCase()).toSet(),
         operationalAttributes = operationalAttributes.map((e) => e.toLowerCase()).toSet() {
     this.schema = schema;
+    for (var e in this.backend.load()) {
+      _put(e);
+    }
   }
 
   /// The schema, or null for a schema-less directory. Setting it does not
@@ -355,11 +384,16 @@ class InMemoryDirectory {
   void _put(LdapEntry e) {
     var key = e.parsedDn.normalized;
     var old = _entries[key];
+    var undo = _undo;
+    if (undo != null && !undo.containsKey(key)) undo[key] = old;
     if (old != null) {
       _unindex(old);
     } else {
       var parent = e.parsedDn.parent;
-      if (parent != null && !parent.isEmpty) _childCount[parent.normalized] = (_childCount[parent.normalized] ?? 0) + 1;
+      if (parent != null && !parent.isEmpty) {
+        _children.putIfAbsent(parent.normalized, () => LinkedHashSet<String>()).add(key);
+      }
+      _seq[key] = _nextSeq++;
     }
     _entries[key] = e;
     _index(e);
@@ -367,31 +401,238 @@ class InMemoryDirectory {
 
   void _drop(LdapEntry e) {
     var key = e.parsedDn.normalized;
-    if (_entries.remove(key) == null) return;
-    _unindex(e);
+    var old = _entries[key];
+    if (old == null) return;
+    var undo = _undo;
+    if (undo != null && !undo.containsKey(key)) undo[key] = old;
+    _entries.remove(key);
+    _seq.remove(key);
+    _unindex(old);
     var parent = e.parsedDn.parent;
     if (parent != null && !parent.isEmpty) {
-      var n = (_childCount[parent.normalized] ?? 1) - 1;
-      if (n <= 0) {
-        _childCount.remove(parent.normalized);
-      } else {
-        _childCount[parent.normalized] = n;
-      }
+      var set = _children[parent.normalized];
+      set?.remove(key);
+      if (set != null && set.isEmpty) _children.remove(parent.normalized);
     }
   }
 
   void _index(LdapEntry e) {
     _reverse.forEach((f, index) => _indexLink(index, f, e));
+    if (_indexes.isNotEmpty) {
+      var key = e.parsedDn.normalized;
+      for (var i in _indexes.values) {
+        i.add(key, e);
+      }
+    }
   }
 
   void _unindex(LdapEntry e) {
     _reverse.forEach((f, index) => _indexLink(index, f, e, remove: true));
+    if (_indexes.isNotEmpty) {
+      var key = e.parsedDn.normalized;
+      for (var i in _indexes.values) {
+        i.remove(key, e);
+      }
+    }
   }
+
+  int _childrenOf(String key) => _children[key]?.length ?? 0;
 
   /// Number of direct subordinates of [dn].
   int childCount(String dn) {
     var key = _normalizeDn(dn);
-    return key == null ? 0 : _childCount[key] ?? 0;
+    return key == null ? 0 : _childrenOf(key);
+  }
+
+  // the entries strictly below [key], parents first (insertion order within
+  // a level)
+  List<LdapEntry> _descendants(String key) {
+    var out = <LdapEntry>[];
+    var queue = Queue<String>()..add(key);
+    while (queue.isNotEmpty) {
+      var children = _children[queue.removeFirst()];
+      if (children == null) continue;
+      for (var c in children) {
+        var e = _entries[c];
+        if (e == null) continue;
+        out.add(e);
+        queue.add(c);
+      }
+    }
+    return out;
+  }
+
+  // ------------------------------------------------------------ transactions
+
+  /// Runs [body] as one atomic unit: if it throws, every change made by it
+  /// (through this directory's methods) is undone and the exception is
+  /// rethrown; otherwise the changes reach the [backend] as a single
+  /// commit. Transactions can be nested: an inner one that fails is undone
+  /// alone, and the outermost one commits.
+  T transaction<T>(T Function() body) {
+    var outer = _undo;
+    var undo = _undo = <String, LdapEntry?>{};
+    _transactionDepth++;
+    try {
+      var result = body();
+      if (outer != null) {
+        undo.forEach((k, v) => outer.putIfAbsent(k, () => v));
+        _undo = outer;
+        return result;
+      }
+      var changes = <DirectoryChange>[
+        for (var k in undo.keys)
+          if (!identical(undo[k], _entries[k])) DirectoryChange(k, _entries[k])
+      ];
+      _undo = null;
+      if (changes.isNotEmpty) backend.commit(changes, _parentsFirst);
+      return result;
+    } catch (_) {
+      _undo = null;
+      _rollback(undo);
+      _undo = outer;
+      rethrow;
+    } finally {
+      _transactionDepth--;
+    }
+  }
+
+  /// True while a [transaction] (or a write) is running.
+  bool get inTransaction => _transactionDepth > 0;
+
+  void _rollback(Map<String, LdapEntry?> undo) {
+    for (var k in undo.keys) {
+      var current = _entries[k];
+      if (current != null) _drop(current);
+    }
+    var originals = undo.values.whereType<LdapEntry>().toList()
+      ..sort((a, b) => a.parsedDn.rdns.length - b.parsedDn.rdns.length);
+    for (var e in originals) {
+      _put(e);
+    }
+  }
+
+  /// Writes a new snapshot of all entries to the [backend] (for a
+  /// [FileDirectoryBackend]: replaces the journal).
+  void compact() => backend.compact(_parentsFirst());
+
+  /// Closes the [backend] (files, locks). The directory must not be written
+  /// afterwards.
+  void close() => backend.close();
+
+  Iterable<LdapEntry> _parentsFirst() => _entries.values;
+
+  // ------------------------------------------------------------ indexes
+
+  /// Indexes [attribute] (stored values only; back links and virtual
+  /// attributes can not be indexed):
+  ///
+  /// * [equality]: `(attr=value)` (with the attribute's equality matcher);
+  /// * [presence]: `(attr=*)`;
+  /// * [substring]: `(attr=*abc*)` and friends, with an index of the
+  ///   3-character sequences of the values (components shorter than 3
+  ///   characters can not use it).
+  ///
+  /// [search] combines the indexes of the terms of AND / OR filters to find
+  /// the candidate entries, then checks the full filter on each of them.
+  /// Indexes are kept up to date by every write and are rebuilt when the
+  /// schema changes the matching rule of the attribute.
+  void addIndex(String attribute, {bool equality = true, bool presence = true, bool substring = false}) {
+    var lower = _baseName(attribute).toLowerCase();
+    var index = _AttributeIndex(lower, matcherFor(lower), equality: equality, presence: presence, substring: substring);
+    _indexes[lower] = index;
+    index.build(_entries);
+  }
+
+  /// Removes the index of [attribute]. Returns true if there was one.
+  bool removeIndex(String attribute) => _indexes.remove(_baseName(attribute).toLowerCase()) != null;
+
+  /// The indexed attributes (lower case).
+  Set<String> get indexedAttributes => _indexes.keys.toSet();
+
+  bool _computedAttribute(String lower) =>
+      _backLinks.containsKey(lower) ||
+      _virtualAttributes.containsKey(lower) ||
+      (generateOperationalAttributes && (lower == 'entrydn' || lower == 'hassubordinates' || lower == 'subschemasubentry'));
+
+  _AttributeIndex? _usableIndex(String? attribute) {
+    if (attribute == null) return null;
+    var lower = _baseName(attribute).toLowerCase();
+    var index = _indexes[lower];
+    if (index == null || _computedAttribute(lower)) return null;
+    var m = matcherFor(lower);
+    if (!identical(m, index.matcher)) {
+      // the matching rule changed (schema): rebuild
+      index = _indexes[lower] = _AttributeIndex(lower, m,
+          equality: index.equality, presence: index.presence, substring: index.substring);
+      index.build(_entries);
+    }
+    return index;
+  }
+
+  // The normalized DNs of the entries that may match [f], or null when the
+  // indexes can not tell (all entries are candidates).
+  Set<String>? _candidates(Filter f) {
+    switch (f.filterType) {
+      case Filter.TYPE_AND:
+        Set<String>? best;
+        var sets = <Set<String>>[];
+        for (var sub in f.subFilters) {
+          var c = _candidates(sub);
+          if (c != null) sets.add(c);
+        }
+        if (sets.isEmpty) return null;
+        sets.sort((a, b) => a.length - b.length);
+        best = sets.first.toSet();
+        for (var s in sets.skip(1)) {
+          best.retainAll(s);
+          if (best.isEmpty) break;
+        }
+        return best;
+      case Filter.TYPE_OR:
+        var out = <String>{};
+        for (var sub in f.subFilters) {
+          var c = _candidates(sub);
+          if (c == null) return null;
+          out.addAll(c);
+        }
+        return out;
+      case Filter.TYPE_EQUALITY:
+        var index = _usableIndex(f.attributeName);
+        if (index == null || !index.equality) return null;
+        var key = index.matcher.normalize(FilterEvaluator.assertionBytes(f.assertionValue));
+        return key == null ? <String>{} : index.equal(key);
+      case Filter.TYPE_PRESENCE:
+        var index = _usableIndex(f.attributeName);
+        if (index == null || !index.presence) return null;
+        return index.present;
+      case Filter.TYPE_SUBSTRING:
+        var s = f as SubstringFilter;
+        var index = _usableIndex(s.attributeName);
+        if (index == null || !index.substring || !_substringIndexable(index.name)) return null;
+        return index.substringCandidates([if (s.initial != null) s.initial!, ...s.any, if (s.finalString != null) s.finalString!]);
+      default:
+        return null;
+    }
+  }
+
+  // substring rules whose matches are found by the 3-gram index (case and
+  // separators are ignored by the index, so it may only over-approximate)
+  bool _substringIndexable(String lower) {
+    var m = substringMatcherFor(lower);
+    if (m == null) return true;
+    const rules = {
+      MatchingRuleIds.caseIgnoreSubstringsMatch,
+      MatchingRuleIds.caseExactSubstringsMatch,
+      MatchingRuleIds.caseIgnoreIA5SubstringsMatch,
+      MatchingRuleIds.caseIgnoreMatch,
+      MatchingRuleIds.caseExactMatch,
+      MatchingRuleIds.caseIgnoreIA5Match,
+      MatchingRuleIds.caseExactIA5Match,
+      MatchingRuleIds.telephoneNumberSubstringsMatch,
+      MatchingRuleIds.numericStringSubstringsMatch,
+    };
+    return rules.contains(m.rule);
   }
 
   Set<String> get _integrityAttributes => {...referentialIntegrityAttributes, ..._forwardLinks.keys};
@@ -457,13 +698,11 @@ class InMemoryDirectory {
   List<LdapEntry> get entries => _entries.values.map((e) => e.copy()).toList();
 
   /// Removes all entries.
-  void clear() {
-    _entries.clear();
-    _childCount.clear();
-    for (var index in _reverse.values) {
-      index.clear();
-    }
-  }
+  void clear() => transaction(() {
+        for (var e in _entries.values.toList().reversed) {
+          _drop(e);
+        }
+      });
 
   static DistinguishedName _parse(String dn) {
     try {
@@ -521,7 +760,9 @@ class InMemoryDirectory {
 
   /// Adds a copy of [entry]. The parent must exist unless the entry is one
   /// of the [baseDns]. Values of the RDN are added if missing.
-  void add(LdapEntry entry) {
+  void add(LdapEntry entry) => transaction(() => _add(entry));
+
+  void _add(LdapEntry entry) {
     var dn = _parse(entry.dn);
     if (dn.isEmpty) throw LdapServerException(ResultCode.UNWILLING_TO_PERFORM, 'Can not add the root DSE');
     if (!_inNamingContext(dn)) {
@@ -551,15 +792,15 @@ class InMemoryDirectory {
   }
 
   /// Deletes [dn]. With [subtree] false (default) the entry must be a leaf.
-  void delete(String dn, {bool subtree = false}) {
+  void delete(String dn, {bool subtree = false}) => transaction(() => _delete(dn, subtree));
+
+  void _delete(String dn, bool subtree) {
     var e = _require(dn);
     var parsed = e.parsedDn;
-    if (!subtree && (_childCount[parsed.normalized] ?? 0) > 0) {
+    if (!subtree && _childrenOf(parsed.normalized) > 0) {
       throw LdapServerException(ResultCode.NOT_ALLOWED_ON_NONLEAF, 'Entry $dn has children');
     }
-    var children = subtree
-        ? _entries.values.where((c) => c.parsedDn.isDescendantOf(parsed, strict: true)).toList()
-        : <LdapEntry>[];
+    var children = subtree ? _descendants(parsed.normalized) : <LdapEntry>[];
     for (var p in plugins) {
       p.prepareDelete(this, e, children);
     }
@@ -586,7 +827,10 @@ class InMemoryDirectory {
   /// With [permissive] (the permissive modify control), adding a value that
   /// already exists and deleting a value or attribute that does not exist
   /// are not errors.
-  void modify(String dn, List<Modification> modifications, {bool permissive = false}) {
+  void modify(String dn, List<Modification> modifications, {bool permissive = false}) =>
+      transaction(() => _modify(dn, modifications, permissive));
+
+  void _modify(String dn, List<Modification> modifications, bool permissive) {
     var stored = _require(dn);
     var e = stored.copy();
     for (var m in modifications) {
@@ -673,7 +917,10 @@ class InMemoryDirectory {
   }
 
   /// Renames / moves [dn] (and its subtree). Returns the new DN.
-  String modifyDn(String dn, String newRdn, {bool deleteOldRdn = true, String? newSuperior}) {
+  String modifyDn(String dn, String newRdn, {bool deleteOldRdn = true, String? newSuperior}) =>
+      transaction(() => _modifyDn(dn, newRdn, deleteOldRdn, newSuperior));
+
+  String _modifyDn(String dn, String newRdn, bool deleteOldRdn, String? newSuperior) {
     var e = _require(dn);
     var oldDn = e.parsedDn;
     RelativeDistinguishedName rdn;
@@ -728,8 +975,7 @@ class InMemoryDirectory {
     if (generateOperationalAttributes) moved.setAttribute('modifyTimestamp', generalizedTime());
 
     // re-key the subtree, parents first
-    var subtree = _entries.values.where((c) => c.parsedDn.isDescendantOf(oldDn, strict: true)).toList()
-      ..sort((a, b) => a.parsedDn.rdns.length - b.parsedDn.rdns.length);
+    var subtree = _descendants(oldDn.normalized);
     var renamed = <String, String?>{oldDn.normalized: newDnString};
     for (var c in [e, ...subtree]) {
       _drop(c);
@@ -804,7 +1050,7 @@ class InMemoryDirectory {
       case 'entrydn':
         return entry.dn;
       case 'hassubordinates':
-        return (_childCount[entry.parsedDn.normalized] ?? 0) > 0 ? 'TRUE' : 'FALSE';
+        return _childrenOf(entry.parsedDn.normalized) > 0 ? 'TRUE' : 'FALSE';
       case 'subschemasubentry':
         return _schema == null ? null : subschemaSubentryDn;
     }
@@ -862,7 +1108,7 @@ class InMemoryDirectory {
     if (!base.isEmpty && !_entries.containsKey(base.normalized)) {
       throw LdapServerException(ResultCode.NO_SUCH_OBJECT, 'Entry $baseDn does not exist', _matchedDn(base));
     }
-    for (var e in _entries.values) {
+    for (var e in _scopeCandidates(base, scope, f)) {
       var dn = e.parsedDn;
       bool inScope;
       switch (scope) {
@@ -883,6 +1129,29 @@ class InMemoryDirectory {
       if (sizeLimit > 0 && result.length >= sizeLimit) break;
     }
     return result;
+  }
+
+  // the entries to test for a search: the base entry, its children, the
+  // index candidates or all entries
+  Iterable<LdapEntry> _scopeCandidates(DistinguishedName base, int scope, Filter f) {
+    var key = base.normalized;
+    if (scope == SearchScope.BASE_LEVEL || scope == SearchScope.ONE_LEVEL) {
+      if (base.isEmpty) return _entries.values;
+      if (scope == SearchScope.BASE_LEVEL) {
+        var e = _entries[key];
+        return e == null ? const [] : [e];
+      }
+      return (_children[key] ?? const <String>{}).map((k) => _entries[k]).whereType<LdapEntry>();
+    }
+    var candidates = _indexes.isEmpty ? null : _candidates(f);
+    if (candidates != null) {
+      var keys = candidates.toList()..sort((a, b) => (_seq[a] ?? 0) - (_seq[b] ?? 0));
+      return keys.map((k) => _entries[k]).whereType<LdapEntry>();
+    }
+    if (base.isEmpty || _isBaseDn(base)) return _entries.values;
+    var list = <LdapEntry>[if (scope != SearchScope.SUBORDINATE_SUBTREE) _entries[key]!, ..._descendants(key)];
+    list.sort((a, b) => (_seq[a.parsedDn.normalized] ?? 0) - (_seq[b.parsedDn.normalized] ?? 0));
+    return list;
   }
 
   /// A copy of [entry] holding only the requested [attributes] (see
@@ -956,5 +1225,87 @@ class InMemoryDirectory {
     var base = baseDn == null ? null : _parse(baseDn);
     var list = _entries.values.where((e) => base == null || e.parsedDn.isDescendantOf(base));
     return writer.writeEntries(list);
+  }
+}
+
+
+class _AttributeIndex {
+  final String name;
+  final ValueMatcher matcher;
+  final bool equality;
+  final bool presence;
+  final bool substring;
+
+  final Map<String, Set<String>> _equal = {};
+  final Set<String> present = {};
+  final Map<String, Set<String>> _grams = {};
+
+  _AttributeIndex(this.name, this.matcher, {required this.equality, required this.presence, required this.substring});
+
+  void build(Map<String, LdapEntry> entries) {
+    entries.forEach(add);
+  }
+
+  Set<String> equal(String key) => _equal[key] ?? const <String>{};
+
+  void add(String key, LdapEntry e) => _apply(key, e, true);
+
+  void remove(String key, LdapEntry e) => _apply(key, e, false);
+
+  void _apply(String key, LdapEntry e, bool add) {
+    var a = e.get(name);
+    if (a == null || a.values.isEmpty) return;
+    if (presence) {
+      add ? present.add(key) : present.remove(key);
+    }
+    for (var v in a.values) {
+      if (equality) {
+        var n = matcher.normalize(v);
+        if (n != null) _update(_equal, n, key, add);
+      }
+      if (substring) {
+        for (var g in grams(utf8.decode(v, allowMalformed: true))) {
+          _update(_grams, g, key, add);
+        }
+      }
+    }
+  }
+
+  static void _update(Map<String, Set<String>> map, String k, String key, bool add) {
+    if (add) {
+      map.putIfAbsent(k, () => <String>{}).add(key);
+    } else {
+      var set = map[k];
+      if (set == null) return;
+      set.remove(key);
+      if (set.isEmpty) map.remove(k);
+    }
+  }
+
+  // case and separators are dropped so that the index finds every value
+  // a case / space / hyphen insensitive substring rule may match
+  static String loose(String s) => s.toLowerCase().replaceAll(RegExp(r'[\s\-.()+]'), '');
+
+  static Set<String> grams(String s) {
+    var l = loose(s);
+    return {for (var i = 0; i + 3 <= l.length; i++) l.substring(i, i + 3)};
+  }
+
+  Set<String>? substringCandidates(List<String> components) {
+    var all = <String>{for (var c in components) ...grams(c)};
+    if (all.isEmpty) return null;
+    Set<String>? out;
+    var sorted = all.toList()..sort((a, b) => (_grams[a]?.length ?? 0) - (_grams[b]?.length ?? 0));
+    for (var g in sorted) {
+      var set = _grams[g];
+      if (set == null) return <String>{};
+      if (out == null) {
+        out = set.toSet();
+      } else {
+        out.retainAll(set);
+      }
+      if (out.isEmpty) break;
+    }
+    return out;
   }
 }

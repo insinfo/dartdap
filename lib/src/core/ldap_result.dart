@@ -82,6 +82,17 @@ class LdapExtendedResult extends LdapResult {
       : super(result.resultCode, result.matchedDN, result.diagnosticMessage, result.referralURLs);
 }
 
+/// The result of a bind step: a SASL bind may carry server credentials
+/// ([serverSaslCredentials]); a Sicily (NTLM) bind carries them in the
+/// [matchedDnBytes].
+class LdapBindResult extends LdapResult {
+  final List<int>? serverSaslCredentials;
+  final List<int> matchedDnBytes;
+
+  LdapBindResult(LdapResult result, this.serverSaslCredentials, this.matchedDnBytes)
+      : super(result.resultCode, result.matchedDN, result.diagnosticMessage, result.referralURLs);
+}
+
 //===============================================================
 /// Generic LDAP Result
 

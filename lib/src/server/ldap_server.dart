@@ -10,13 +10,16 @@ import 'package:logging/logging.dart';
 import '../control/control.dart';
 import '../core/ldap_result.dart';
 import '../core/modification.dart';
+import '../core/ntlm.dart';
 import 'ber.dart';
 import 'distinguished_name.dart';
 import 'in_memory_directory.dart';
 import 'ldap_entry.dart';
+import 'ntlm_authenticator.dart';
 import 'operations.dart';
 import 'schema/matching.dart';
 import 'server_codec.dart';
+import 'server_events.dart';
 import 'server_exception.dart';
 
 final Logger _log = Logger('ldap.server');
@@ -65,8 +68,13 @@ class LdapListener {
 /// and ManageDsaIT (RFC 3296). Behaviour can be adapted with
 /// [interceptors] (see [LdapServerInterceptor]).
 ///
-/// NTLM, Kerberos / GSSAPI and other SASL mechanisms, referrals,
-/// replication and persistent search are not implemented.
+/// NTLM binds (Sicily and SASL GSS-SPNEGO) are available with [ntlm].
+/// Operations: connection limits ([maxConnections],
+/// [maxConnectionsPerAddress]), [idleTimeout], graceful [shutdown], and
+/// [events] / [metrics] for logs and monitoring.
+///
+/// Kerberos / GSSAPI and other SASL mechanisms, referrals, replication and
+/// persistent search are not implemented.
 ///
 /// ```dart
 /// var directory = InMemoryDirectory(baseDns: ['dc=example,dc=com']);
@@ -106,7 +114,7 @@ class LdapServer {
   static const allOperationalAttributesFeature = '1.3.6.1.4.1.4203.1.5.1';
 
   /// The version published as `vendorVersion` in the root DSE.
-  static const vendorVersion = '0.15.0';
+  static const vendorVersion = '0.16.0';
 
   final InMemoryDirectory directory;
 
@@ -167,6 +175,27 @@ class LdapServer {
 
   SecurityContext? _startTlsContext;
 
+  NtlmAuthenticator? _ntlm;
+
+  /// Maximum number of simultaneous connections (0 = no limit). Extra
+  /// connections get a notice of disconnection (busy) and are closed.
+  int maxConnections;
+
+  /// Maximum number of simultaneous connections from one IP address (0 =
+  /// no limit).
+  int maxConnectionsPerAddress;
+
+  /// Connections without any request for this long (and nothing in
+  /// progress) are closed with a notice of disconnection. Null = never.
+  Duration? idleTimeout;
+
+  /// Operation counters (see [LdapServerMetrics]).
+  final LdapServerMetrics metrics = LdapServerMetrics();
+
+  final StreamController<LdapServerEvent> _events = StreamController<LdapServerEvent>.broadcast();
+
+  bool _shuttingDown = false;
+
   final List<LdapListener> _listeners = [];
   final Set<_Connection> _connections = {};
   int _nextConnectionId = 1;
@@ -188,6 +217,10 @@ class LdapServer {
     this.requestClientCertificate = false,
     this.maxTimeLimit = 0,
     this.certificateMapper,
+    NtlmAuthenticator? ntlm,
+    this.maxConnections = 0,
+    this.maxConnectionsPerAddress = 0,
+    this.idleTimeout,
   })  : interceptors = interceptors ?? [],
         authenticationRequired = authenticationRequired ?? {},
         additionalBindCredentials = additionalBindCredentials ?? {},
@@ -208,7 +241,35 @@ class LdapServer {
     root.putIfAbsent('supportedFeatures', () => [allOperationalAttributesFeature]);
     root.putIfAbsent('supportedSASLMechanisms', () => ['EXTERNAL']);
     root.putIfAbsent('vendorVersion', () => vendorVersion);
+    if (ntlm != null) this.ntlm = ntlm;
   }
+
+  /// NTLM authentication (see [NtlmAuthenticator]), or null when NTLM
+  /// binds are refused (authMethodNotSupported). Setting it publishes
+  /// `GSS-SPNEGO` in the root DSE `supportedSASLMechanisms`.
+  NtlmAuthenticator? get ntlm => _ntlm;
+  set ntlm(NtlmAuthenticator? value) {
+    _ntlm = value;
+    var root = directory.rootDseAttributes;
+    var current = root['supportedSASLMechanisms'];
+    var list = <String>[
+      if (current is List) ...current.map((e) => '$e') else if (current != null) '$current',
+    ];
+    list.remove('GSS-SPNEGO');
+    if (value != null) list.insert(0, 'GSS-SPNEGO');
+    root['supportedSASLMechanisms'] = list;
+  }
+
+  /// Events for logs, audit and monitoring (see [LdapServerEvent]): a
+  /// broadcast stream; events without listeners are dropped.
+  Stream<LdapServerEvent> get events => _events.stream;
+
+  void _emit(LdapServerEvent Function() event) {
+    if (_events.hasListener) _events.add(event());
+  }
+
+  /// True after [shutdown] started.
+  bool get isShuttingDown => _shuttingDown;
 
   /// The security context of StartTLS, or null when StartTLS is not offered.
   /// Setting it adds / removes [startTlsOid] in [supportedExtensions] and
@@ -257,7 +318,39 @@ class LdapServer {
     return s.port;
   }
 
-  /// Closes the listeners and all client connections.
+  /// Stops the server gracefully: closes the listeners (no new
+  /// connections), stops reading new requests, waits up to [timeout] for
+  /// the operations in progress to send their responses, then sends a
+  /// notice of disconnection (unavailable) to every client and closes the
+  /// connections. Returns the number of connections that still had work in
+  /// progress when the deadline passed.
+  Future<int> shutdown({Duration timeout = const Duration(seconds: 10)}) async {
+    if (_shuttingDown) return 0;
+    _shuttingDown = true;
+    _emit(() => LdapServerEvent(LdapServerEventType.shutdownStarted, detail: 'connections=${_connections.length}'));
+    for (var l in _listeners) {
+      await l._close();
+    }
+    _listeners.clear();
+    var connections = _connections.toList();
+    for (var c in connections) {
+      c._stopReading();
+    }
+    var drained = Future.wait(connections.map((c) => c._queue.catchError((Object _) {})));
+    var timedOut = false;
+    await Future.any<void>([drained, Future<void>.delayed(timeout, () => timedOut = true)]);
+    var busy = timedOut ? connections.where((c) => c._inFlight > 0).length : 0;
+    for (var c in _connections.toList()) {
+      c._disconnect('The server is shutting down', resultCode: ResultCode.UNAVAILABLE, reason: 'shutdown');
+    }
+    _connections.clear();
+    _emit(() => LdapServerEvent(LdapServerEventType.shutdownCompleted, detail: 'unfinished=$busy'));
+    _shuttingDown = false;
+    return busy;
+  }
+
+  /// Closes the listeners and all client connections at once (see
+  /// [shutdown] for a graceful stop).
   Future<void> close() async {
     for (var l in _listeners) {
       await l._close();
@@ -270,6 +363,34 @@ class LdapServer {
   }
 
   void _accept(Socket socket, bool secure) {
+    String? refusal;
+    if (_shuttingDown) {
+      refusal = 'shutting down';
+    } else if (maxConnections > 0 && _connections.length >= maxConnections) {
+      refusal = 'too many connections';
+    } else if (maxConnectionsPerAddress > 0 &&
+        _connections.where((c) => c.context.remoteAddress.address == socket.remoteAddress.address).length >=
+            maxConnectionsPerAddress) {
+      refusal = 'too many connections from ${socket.remoteAddress.address}';
+    }
+    if (refusal != null) {
+      metrics.connectionsRejected++;
+      _emit(() => LdapServerEvent(LdapServerEventType.connectionRejected,
+          remoteAddress: socket.remoteAddress, remotePort: socket.remotePort, detail: refusal));
+      _log.fine('Refused connection from ${socket.remoteAddress.address}: $refusal');
+      try {
+        var op = ASN1Sequence(tag: LdapServerCodec.extendedResponse);
+        LdapServerCodec.addResult(op, _shuttingDown ? ResultCode.UNAVAILABLE : ResultCode.BUSY, '',
+            'Connection refused: $refusal', const []);
+        op.add(ASN1OctetString(LdapServerCodec.noticeOfDisconnectionOid, tag: 0x8A));
+        socket.add(LdapServerCodec.message(0, op));
+        socket.close().catchError((Object _) => socket).whenComplete(socket.destroy);
+      } on Object {
+        socket.destroy();
+      }
+      return;
+    }
+    metrics.connectionsAccepted++;
     socket.setOption(SocketOption.tcpNoDelay, true);
     var context = LdapClientContext(
         _nextConnectionId++, secure, socket.remoteAddress, socket.remotePort, socket.port, this);
@@ -279,6 +400,11 @@ class LdapServer {
     var c = _Connection(this, socket, context);
     _connections.add(c);
     _log.fine('Connection $context');
+    _emit(() => LdapServerEvent(LdapServerEventType.connectionOpened,
+        connectionId: context.connectionId,
+        remoteAddress: context.remoteAddress,
+        remotePort: context.remotePort,
+        detail: secure ? 'ldaps' : 'ldap'));
     c.start();
   }
 
@@ -309,6 +435,14 @@ class _Connection {
   final Set<int> _abandoned = {};
   final Map<String, _PagedState> _paged = {};
   bool _closed = false;
+  // requests read and not answered yet
+  int _inFlight = 0;
+  Timer? _idleTimer;
+  String _closeReason = 'client closed';
+  // NTLM bind in progress: the server challenge, and whether the client
+  // wrapped its token in SPNEGO
+  Uint8List? _ntlmChallenge;
+  bool _ntlmSpnego = false;
 
   _Connection(this.server, this.socket, this.context);
 
@@ -316,15 +450,43 @@ class _Connection {
 
   void start() {
     _subscription = socket.listen(_onData, onError: (Object e) => close(), onDone: close, cancelOnError: true);
+    _armIdleTimer();
+  }
+
+  void _armIdleTimer() {
+    _idleTimer?.cancel();
+    var t = server.idleTimeout;
+    if (t == null || _closed) return;
+    _idleTimer = Timer(t, () {
+      if (_closed) return;
+      if (_inFlight > 0) {
+        _armIdleTimer();
+        return;
+      }
+      server.metrics.idleDisconnects++;
+      _disconnect('Idle timeout', resultCode: ResultCode.UNAVAILABLE, reason: 'idle timeout');
+    });
+  }
+
+  void _stopReading() {
+    _subscription?.pause();
+    _idleTimer?.cancel();
   }
 
   void close() {
     if (_closed) return;
     _closed = true;
+    _idleTimer?.cancel();
     server._connections.remove(this);
     _paged.clear();
     socket.destroy();
     _log.fine('Closed ${context.connectionId}');
+    server._emit(() => LdapServerEvent(LdapServerEventType.connectionClosed,
+        connectionId: context.connectionId,
+        remoteAddress: context.remoteAddress,
+        remotePort: context.remotePort,
+        bindDn: context.bindDn,
+        detail: _closeReason));
   }
 
   void _send(Uint8List bytes) {
@@ -337,16 +499,22 @@ class _Connection {
     }
   }
 
-  void _disconnect(String reason) {
-    _log.warning('Disconnecting ${context.connectionId}: $reason');
+  void _disconnect(String message, {int resultCode = ResultCode.PROTOCOL_ERROR, String? reason}) {
+    if (resultCode == ResultCode.PROTOCOL_ERROR) {
+      _log.warning('Disconnecting ${context.connectionId}: $message');
+    } else {
+      _log.fine('Disconnecting ${context.connectionId}: $message');
+    }
+    _closeReason = reason ?? 'disconnected: $message';
     var op = ASN1Sequence(tag: LdapServerCodec.extendedResponse);
-    LdapServerCodec.addResult(op, ResultCode.PROTOCOL_ERROR, '', reason, const []);
+    LdapServerCodec.addResult(op, resultCode, '', message, const []);
     op.add(ASN1OctetString(LdapServerCodec.noticeOfDisconnectionOid, tag: 0x8A));
     _send(LdapServerCodec.message(0, op));
     close();
   }
 
   void _onData(Uint8List data) {
+    if (data.isNotEmpty) _armIdleTimer();
     _pending.addAll(data);
     while (!_closed && !_startingTls) {
       int? len;
@@ -387,10 +555,11 @@ class _Connection {
         }
         continue;
       }
+      _inFlight++;
       _queue = _queue.then((_) => _process(id, op, controls)).catchError((Object e, StackTrace st) {
         _log.severe('Error processing message $id', e, st);
         _disconnect('Internal error');
-      });
+      }).whenComplete(() => _inFlight--);
     }
   }
 
@@ -438,6 +607,7 @@ class _Connection {
         case LdapServerCodec.bindRequest:
           return await _bind(id, op, controls);
         case LdapServerCodec.unbindRequest:
+          _closeReason = 'unbind';
           close();
           return;
         case LdapServerCodec.searchRequest:
@@ -514,14 +684,53 @@ class _Connection {
     throw LdapServerException(server.authenticationRequiredResultCode, server.authenticationRequiredMessage);
   }
 
-  void _sendResult(int id, int tag, LdapOperationResult r, List<Control> controls) {
+  void _sendResult(int id, int tag, LdapOperationResult r, List<Control> controls, {Uint8List? matchedDnBytes}) {
     var seq = ASN1Sequence(tag: tag);
-    LdapServerCodec.addResult(seq, r.resultCode, r.matchedDn, r.diagnosticMessage, r.referrals);
+    if (matchedDnBytes != null) {
+      seq.add(ASN1Enumerated(r.resultCode));
+      seq.add(ASN1OctetString(matchedDnBytes));
+      seq.add(ASN1OctetString(r.diagnosticMessage));
+    } else {
+      LdapServerCodec.addResult(seq, r.resultCode, r.matchedDn, r.diagnosticMessage, r.referrals);
+    }
     if (tag == LdapServerCodec.extendedResponse) {
       if (r.responseName != null) seq.add(ASN1OctetString(r.responseName, tag: 0x8A));
       if (r.responseValue != null) seq.add(ASN1OctetString(r.responseValue, tag: 0x8B));
     }
+    if (tag == LdapServerCodec.bindResponse && r.serverSaslCredentials != null && matchedDnBytes == null) {
+      seq.add(ASN1OctetString(r.serverSaslCredentials, tag: 0x87));
+    }
     _send(LdapServerCodec.message(id, seq, controls));
+  }
+
+  // sends the response of [op] and reports it (events, metrics)
+  void _finish(LdapOperation op, int tag, LdapOperationResult r,
+      {int? entries, String? dn, String? detail, String? bindDn, Uint8List? matchedDnBytes}) {
+    _sendResult(op.messageId, tag, r, op.responseControls, matchedDnBytes: matchedDnBytes);
+    var m = server.metrics;
+    var elapsed = DateTime.now().difference(op.startTime);
+    m.operations[op.type] = (m.operations[op.type] ?? 0) + 1;
+    m.time[op.type] = (m.time[op.type] ?? Duration.zero) + elapsed;
+    var error = r.resultCode != ResultCode.OK &&
+        r.resultCode != ResultCode.COMPARE_TRUE &&
+        r.resultCode != ResultCode.COMPARE_FALSE &&
+        r.resultCode != ResultCode.SASL_BIND_IN_PROGRESS;
+    if (error) m.errors[op.type] = (m.errors[op.type] ?? 0) + 1;
+    if (error && op.type == LdapOperationType.bind) m.failedBinds++;
+    if (entries != null) m.entriesReturned += entries;
+    server._emit(() => LdapServerEvent(LdapServerEventType.operation,
+        connectionId: context.connectionId,
+        remoteAddress: context.remoteAddress,
+        remotePort: context.remotePort,
+        operation: op.type,
+        messageId: op.messageId,
+        dn: dn,
+        bindDn: bindDn ?? context.bindDn,
+        resultCode: r.resultCode,
+        diagnosticMessage: r.diagnosticMessage,
+        duration: elapsed,
+        entries: entries,
+        detail: detail));
   }
 
   // ---------------------------------------------------------------------
@@ -533,8 +742,26 @@ class _Connection {
     var dn = c[1].asString;
     var auth = c[2];
     BindOperation op;
+    var sicily = false;
+    if (auth.tag == 0x89) {
+      // Sicily package discovery: the packages in the matchedDN
+      var available = server.ntlm != null;
+      _sendResult(
+          id,
+          LdapServerCodec.bindResponse,
+          available
+              ? LdapOperationResult.success()
+              : LdapOperationResult(ResultCode.AUTH_METHOD_NOT_SUPPORTED, diagnosticMessage: 'NTLM is not enabled'),
+          const [],
+          matchedDnBytes: available ? utf8.encode('NTLM') : null);
+      return;
+    }
     if (auth.tag == 0x80) {
       op = BindOperation(context, id, controls, dn, Uint8List.fromList(auth.content));
+    } else if (auth.tag == 0x8A || auth.tag == 0x8B) {
+      sicily = true;
+      op = BindOperation(context, id, controls, '', Uint8List(0),
+          saslMechanism: 'SICILY', saslCredentials: Uint8List.fromList(auth.content));
     } else if (auth.tag == 0xA3) {
       var sasl = auth.children;
       op = BindOperation(context, id, controls, dn, Uint8List(0),
@@ -555,13 +782,27 @@ class _Connection {
       result = await _before(op, (i, o) => i.processBindRequest(o), _executeBind);
     }
     result = await _after(op, result, (i, o, r) => i.processBindResult(o, r));
-    setContextBindDn(context, result.isSuccess ? op.dn : '');
-    _sendResult(id, LdapServerCodec.bindResponse, result, op.responseControls);
+    var inProgress = _ntlmChallenge != null && (result.isSuccess || result.resultCode == ResultCode.SASL_BIND_IN_PROGRESS);
+    if (!inProgress) _ntlmChallenge = null;
+    setContextBindDn(context, result.isSuccess && !inProgress ? op.dn : '');
+    var mechanism = op.saslMechanism?.toUpperCase();
+    var method = mechanism == null
+        ? 'simple'
+        : mechanism == 'SICILY' || mechanism == 'GSS-SPNEGO' || mechanism == 'NTLM'
+            ? 'NTLM${inProgress ? ' challenge' : ''}'
+            : 'SASL $mechanism';
+    _finish(op, LdapServerCodec.bindResponse, result,
+        dn: op.dn,
+        detail: 'method=$method',
+        bindDn: context.bindDn,
+        matchedDnBytes: sicily && inProgress && result.isSuccess ? result.serverSaslCredentials : null);
   }
 
-  LdapOperationResult _executeBind(BindOperation op) {
+  FutureOr<LdapOperationResult> _executeBind(BindOperation op) {
     if (op.saslMechanism != null) {
-      if (op.saslMechanism!.toUpperCase() == 'EXTERNAL') return _externalBind(op);
+      var mechanism = op.saslMechanism!.toUpperCase();
+      if (mechanism == 'EXTERNAL') return _externalBind(op);
+      if (mechanism == 'SICILY' || mechanism == 'GSS-SPNEGO' || mechanism == 'NTLM') return _ntlmBind(op, mechanism);
       throw LdapServerException(
           ResultCode.AUTH_METHOD_NOT_SUPPORTED, 'SASL ${op.saslMechanism} is not supported');
     }
@@ -585,6 +826,69 @@ class _Connection {
     if (directory.checkPassword(op.dn, op.password)) return LdapOperationResult.success();
     throw LdapServerException(ResultCode.INVALID_CREDENTIALS, 'Invalid credentials');
   }
+
+  // NTLM in a Sicily bind or in SASL GSS-SPNEGO / NTLM
+  Future<LdapOperationResult> _ntlmBind(BindOperation op, String mechanism) async {
+    var ntlm = server.ntlm;
+    if (ntlm == null) {
+      _ntlmChallenge = null;
+      throw LdapServerException(ResultCode.AUTH_METHOD_NOT_SUPPORTED, 'NTLM is not enabled');
+    }
+    var sicily = mechanism == 'SICILY';
+    var token = op.saslCredentials ?? Uint8List(0);
+    var raw = Ntlm.unwrap(token);
+    var type = raw == null ? null : Ntlm.messageType(raw);
+    if (type == 1) {
+      _ntlmSpnego = !sicily && raw!.length != token.length;
+      var negotiate = NtlmNegotiateMessage.parse(raw!);
+      var serverChallenge = Ntlm.randomBytes(8);
+      var challenge = ntlm.challenge(negotiate, serverChallenge).encode();
+      _ntlmChallenge = serverChallenge;
+      return LdapOperationResult(sicily ? ResultCode.OK : ResultCode.SASL_BIND_IN_PROGRESS)
+        ..serverSaslCredentials = _ntlmSpnego ? _spnegoChallenge(challenge) : challenge;
+    }
+    var serverChallenge = _ntlmChallenge;
+    _ntlmChallenge = null;
+    if (type != 3 || serverChallenge == null) {
+      throw LdapServerException(ResultCode.PROTOCOL_ERROR, 'Unexpected NTLM message');
+    }
+    NtlmAuthenticateMessage auth;
+    try {
+      auth = NtlmAuthenticateMessage.parse(raw!);
+    } on FormatException catch (e) {
+      throw LdapServerException(ResultCode.PROTOCOL_ERROR, 'Malformed NTLM message: ${e.message}');
+    }
+    if (auth.isAnonymous) {
+      throw LdapServerException(ResultCode.INAPPROPRIATE_AUTHENTICATION, 'Anonymous NTLM is not allowed');
+    }
+    NtlmAccount? account;
+    if (ntlm.isOwnDomain(auth.domain)) {
+      var resolver = ntlm.resolver;
+      account = resolver != null
+          ? await resolver(context, auth.domain, auth.user)
+          : NtlmAuthenticator.directoryResolver(directory, auth.user);
+    }
+    var ok = account != null && auth.verify(account.ntHash, serverChallenge, allowV1: ntlm.allowNtlmV1);
+    ntlm.onResult?.call(context, account, ok);
+    if (!ok) throw LdapServerException(ResultCode.INVALID_CREDENTIALS, 'Invalid credentials');
+    op.dn = account.dn;
+    return LdapOperationResult.success()..serverSaslCredentials = _ntlmSpnego ? _spnegoAccepted : null;
+  }
+
+  // SPNEGO NegTokenResp: accept-incomplete, NTLMSSP mech, the challenge
+  static Uint8List _spnegoChallenge(Uint8List challenge) {
+    var state = ASN1Sequence(tag: 0xA0)..add(ASN1Enumerated(1));
+    var mech = ASN1Sequence(tag: 0xA1)..add(ASN1ObjectIdentifier.fromComponentString('1.3.6.1.4.1.311.2.2.10'));
+    var token = ASN1Sequence(tag: 0xA2)..add(ASN1OctetString(challenge));
+    var resp = ASN1Sequence()
+      ..add(state)
+      ..add(mech)
+      ..add(token);
+    return (ASN1Sequence(tag: 0xA1)..add(resp)).encodedBytes;
+  }
+
+  static final Uint8List _spnegoAccepted =
+      (ASN1Sequence(tag: 0xA1)..add(ASN1Sequence()..add(ASN1Sequence(tag: 0xA0)..add(ASN1Enumerated(0))))).encodedBytes;
 
   // SASL EXTERNAL (RFC 4422 appendix A) with the TLS client certificate
   LdapOperationResult _externalBind(BindOperation op) {
@@ -637,6 +941,7 @@ class _Connection {
     var limit = op.timeLimit;
     if (server.maxTimeLimit > 0 && (limit <= 0 || limit > server.maxTimeLimit)) limit = server.maxTimeLimit;
     var deadline = limit > 0 ? op.startTime.add(Duration(seconds: limit)) : null;
+    var sent = 0;
     for (var entry in entries) {
       if (_closed) return;
       if (_abandoned.remove(id)) return;
@@ -655,12 +960,14 @@ class _Connection {
       }
       if (out == null) continue;
       _send(LdapServerCodec.message(id, LdapServerCodec.searchEntry(out, typesOnly: op.typesOnly)));
+      sent++;
       // let other connections / the abandon request run on big searches
       if (entries.length > 200) await Future<void>.delayed(Duration.zero);
     }
     if (_abandoned.remove(id)) return;
     result = await _after(op, result, (i, o, r) => i.processSearchResult(o, r));
-    _sendResult(id, LdapServerCodec.searchResultDone, result, op.responseControls);
+    _finish(op, LdapServerCodec.searchResultDone, result,
+        dn: op.baseDn, entries: sent, detail: 'scope=${op.scope} filter=${op.filter}');
   }
 
   (List<LdapEntry>, LdapOperationResult) _executeSearch(SearchOperation op) {
@@ -850,7 +1157,7 @@ class _Connection {
       return LdapOperationResult.success();
     });
     result = await _after(op, result, (i, o, r) => i.processAddResult(o, r));
-    _sendResult(id, LdapServerCodec.addResponse, result, op.responseControls);
+    _finish(op, LdapServerCodec.addResponse, result, dn: op.entry.dn);
   }
 
   Future<void> _modify(int id, BerElement e, List<Control> controls) async {
@@ -874,7 +1181,8 @@ class _Connection {
       return LdapOperationResult.success();
     });
     result = await _after(op, result, (i, o, r) => i.processModifyResult(o, r));
-    _sendResult(id, LdapServerCodec.modifyResponse, result, op.responseControls);
+    _finish(op, LdapServerCodec.modifyResponse, result,
+        dn: op.dn, detail: 'attributes=${op.modifications.map((m) => m.attributeName).join(',')}');
   }
 
   Future<void> _delete(int id, BerElement e, List<Control> controls) async {
@@ -884,7 +1192,7 @@ class _Connection {
       return LdapOperationResult.success();
     });
     result = await _after(op, result, (i, o, r) => i.processDeleteResult(o, r));
-    _sendResult(id, LdapServerCodec.deleteResponse, result, op.responseControls);
+    _finish(op, LdapServerCodec.deleteResponse, result, dn: op.dn);
   }
 
   Future<void> _modifyDn(int id, BerElement e, List<Control> controls) async {
@@ -897,7 +1205,7 @@ class _Connection {
       return LdapOperationResult.success();
     });
     result = await _after(op, result, (i, o, r) => i.processModifyDnResult(o, r));
-    _sendResult(id, LdapServerCodec.modifyDnResponse, result, op.responseControls);
+    _finish(op, LdapServerCodec.modifyDnResponse, result, dn: op.dn, detail: 'newrdn=${op.newRdn}');
   }
 
   Future<void> _compare(int id, BerElement e, List<Control> controls) async {
@@ -909,7 +1217,7 @@ class _Connection {
       return LdapOperationResult(same ? ResultCode.COMPARE_TRUE : ResultCode.COMPARE_FALSE);
     });
     result = await _after(op, result, (i, o, r) => i.processCompareResult(o, r));
-    _sendResult(id, LdapServerCodec.compareResponse, result, op.responseControls);
+    _finish(op, LdapServerCodec.compareResponse, result, dn: op.dn, detail: 'attribute=${op.attribute}');
   }
 
   Future<void> _extended(int id, BerElement e, List<Control> controls) async {
@@ -943,7 +1251,7 @@ class _Connection {
     });
     result = await _after(op, result, (i, o, r) => i.processExtendedResult(o, r));
     if (startTls) result.responseName ??= LdapServer.startTlsOid;
-    _sendResult(id, LdapServerCodec.extendedResponse, result, op.responseControls);
+    _finish(op, LdapServerCodec.extendedResponse, result, detail: 'name=${op.requestName}');
     if (startTls) {
       var tlsContext = server.startTlsContext;
       if (result.isSuccess && tlsContext != null && !_closed) {

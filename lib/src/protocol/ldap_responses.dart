@@ -8,7 +8,22 @@ part of 'ldap_protocol.dart';
 //              serverSaslCreds    [7] OCTET STRING OPTIONAL }
 
 class BindResponse extends ResponseOp {
-  BindResponse(super.m);
+  /// The serverSaslCreds of a SASL bind, if any.
+  Uint8List? serverSaslCredentials;
+
+  /// The raw matchedDN (Sicily binds carry the NTLM challenge in it).
+  Uint8List matchedDnBytes = Uint8List(0);
+
+  static const int TYPE_SERVER_SASL_CREDS = 0x87;
+
+  BindResponse(LDAPMessage m) : super(m) {
+    var elements = m.protocolOp.elements;
+    if (elements.length > 1) matchedDnBytes = Uint8List.fromList(elements[1].valueBytes());
+    for (var e in elements.skip(3)) {
+      if (e.tag == TYPE_SERVER_SASL_CREDS) serverSaslCredentials = Uint8List.fromList(e.valueBytes());
+    }
+    _ldapResult = LdapBindResult(_ldapResult, serverSaslCredentials, matchedDnBytes);
+  }
 }
 
 /// Search result done

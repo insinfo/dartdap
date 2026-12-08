@@ -101,6 +101,54 @@ class ActiveDirectoryPasswordPolicy {
     );
   }
 
+  /// Reads the policy from a Password Settings Object (PSO,
+  /// `msDS-PasswordSettings`): `msDS-MinimumPasswordLength`,
+  /// `msDS-PasswordComplexityEnabled`, `msDS-PasswordHistoryLength`,
+  /// `msDS-MinimumPasswordAge`, `msDS-MaximumPasswordAge`,
+  /// `msDS-LockoutThreshold`, `msDS-LockoutDuration` and
+  /// `msDS-LockoutObservationWindow`.
+  factory ActiveDirectoryPasswordPolicy.fromPso(LdapEntry pso) {
+    int i(String name, int def) => int.tryParse(pso.getString(name) ?? '') ?? def;
+    bool b(String name, bool def) {
+      var v = pso.getString(name)?.trim().toUpperCase();
+      return v == null ? def : v == 'TRUE';
+    }
+
+    Duration? d(String name, Duration? def) {
+      var v = int.tryParse(pso.getString(name) ?? '');
+      if (v == null) return def;
+      return FileTime.toDuration(v);
+    }
+
+    const defaults = ActiveDirectoryPasswordPolicy();
+    return ActiveDirectoryPasswordPolicy(
+      minLength: i('msDS-MinimumPasswordLength', defaults.minLength),
+      complexity: b('msDS-PasswordComplexityEnabled', defaults.complexity),
+      historyLength: i('msDS-PasswordHistoryLength', defaults.historyLength),
+      minAge: d('msDS-MinimumPasswordAge', defaults.minAge) ?? Duration.zero,
+      maxAge: d('msDS-MaximumPasswordAge', defaults.maxAge),
+      lockoutThreshold: i('msDS-LockoutThreshold', defaults.lockoutThreshold),
+      lockoutDuration: d('msDS-LockoutDuration', defaults.lockoutDuration),
+      lockoutObservationWindow: d('msDS-LockoutObservationWindow', defaults.lockoutObservationWindow) ?? Duration.zero,
+    );
+  }
+
+  /// The attributes of a `msDS-PasswordSettings` object holding this
+  /// policy, with [precedence] (`msDS-PasswordSettingsPrecedence`).
+  Map<String, Object> toPsoAttributes({required int precedence}) => {
+        'msDS-MinimumPasswordLength': '$minLength',
+        'msDS-PasswordComplexityEnabled': complexity ? 'TRUE' : 'FALSE',
+        'msDS-PasswordHistoryLength': '$historyLength',
+        'msDS-PasswordReversibleEncryptionEnabled': 'FALSE',
+        'msDS-MinimumPasswordAge': '${FileTime.fromDuration(minAge)}',
+        'msDS-MaximumPasswordAge': maxAge == null ? '-9223372036854775808' : '${FileTime.fromDuration(maxAge!)}',
+        'msDS-LockoutThreshold': '$lockoutThreshold',
+        'msDS-LockoutDuration':
+            lockoutDuration == null ? '-9223372036854775808' : '${FileTime.fromDuration(lockoutDuration!)}',
+        'msDS-LockoutObservationWindow': '${FileTime.fromDuration(lockoutObservationWindow)}',
+        'msDS-PasswordSettingsPrecedence': '$precedence',
+      };
+
   /// Checks length and complexity. Returns null when [password] is
   /// acceptable, or the reason.
   String? check(String password, {String? samAccountName, String? displayName}) {

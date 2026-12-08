@@ -31,6 +31,10 @@ class AdAttributeSchema {
   /// Link id: even for forward links (e.g. `member` = 2), odd for back links
   /// (`memberOf` = 3).
   final int? linkId;
+  /// The property set the attribute belongs to (its
+  /// `attributeSecurityGUID`, e.g. Personal-Information), used by access
+  /// control entries that grant a whole set.
+  final String? attributeSecurityGuid;
   final String? schemaIdGuid;
 
   const AdAttributeSchema(this.cn, this.ldapDisplayName, this.attributeId, this.attributeSyntax, this.omSyntax,
@@ -41,7 +45,8 @@ class AdAttributeSchema {
       this.rangeUpper,
       this.linkId,
       this.omObjectClass,
-      this.schemaIdGuid});
+      this.schemaIdGuid,
+      this.attributeSecurityGuid});
 
   /// The LDAP syntax OID of this attribute ([MS-ADTS] 3.1.1.2.2.2).
   String get ldapSyntax {
@@ -118,6 +123,8 @@ class AdClassSchema {
 
   /// The `cn` of the default object category, e.g. `Person` for `user`.
   final String? defaultObjectCategory;
+  /// The security descriptor (SDDL) given to new objects of the class.
+  final String? defaultSecurityDescriptor;
   final String? schemaIdGuid;
 
   const AdClassSchema(this.cn, this.ldapDisplayName, this.governsId, this.objectClassCategory, this.subClassOf,
@@ -127,7 +134,8 @@ class AdClassSchema {
       required this.auxiliaryClasses,
       required this.possibleSuperiors,
       this.defaultObjectCategory,
-      this.schemaIdGuid});
+      this.schemaIdGuid,
+      this.defaultSecurityDescriptor});
 
   ObjectClassKind get kind => switch (objectClassCategory) {
         2 => ObjectClassKind.abstract,

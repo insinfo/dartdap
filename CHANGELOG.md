@@ -1,4 +1,102 @@
 # Change Log
+## 0.16.0
+
+Compatible with 0.15.0: no public API was removed and no signature changed;
+the behaviour changes are listed at the end.
+
+- In-memory directory, persistence and performance:
+  - `DirectoryBackend` with a crash-safe `FileDirectoryBackend` (an LDIF
+    snapshot plus an append-only, CRC-protected journal; atomic snapshot
+    replace on compaction; an exclusive lock per folder) and the default
+    `MemoryDirectoryBackend`. `InMemoryDirectory(backend:)`, `close()`,
+    `compact()`.
+  - Every write is atomic: a failing plugin, schema check or backend commit
+    leaves the directory unchanged (an undo log rolls it back). `transaction`
+    groups several writes into one atomic unit and one backend commit.
+  - Attribute indexes: `addIndex(attr, {equality, presence, substring})`,
+    `removeIndex`, `indexedAttributes`. `search` plans candidates from the
+    indexes of AND / OR / equality / presence / substring terms (substring
+    uses a 3-gram index). Base and one-level searches use the DN child index,
+    so they no longer scan all entries.
+- Server operations and observability:
+  - connection limits `maxConnections` and `maxConnectionsPerAddress`
+    (refused connections get a notice of disconnection), `idleTimeout`;
+  - graceful `shutdown({timeout})`: stop listening, stop reading, drain the
+    operations in progress, send a notice of disconnection, close;
+  - `events` (a broadcast `Stream<LdapServerEvent>`) and `metrics`
+    (`LdapServerMetrics`) for audit and monitoring, never carrying passwords
+    or credentials.
+- Generic access control: the `AccessControl` interceptor with ordered
+  `AccessRule`s (base / scope, rights read / search / compare / write / add /
+  delete / rename, allow / deny, attribute lists, an optional filter, and
+  subjects anyone / anonymous / authenticated / self / `dn:` / `subtree:` /
+  `group:`), `defaultAllow`, administrator bypass and JSON configuration
+  (`AccessControl.fromJson`). Search hides unreadable entries and attributes.
+- NTLM (MS-NLMP) authentication:
+  - client `LdapConnection.bindNtlm(domain:, user:, password: | ntHash:)`
+    over Microsoft's Sicily bind (the default) or SASL `GSS-SPNEGO`, NTLMv2
+    by default, NTLMv1 optional;
+  - server `NtlmAuthenticator` (negotiate -> challenge -> authenticate)
+    validating NTLMv1 / NTLMv2 / LMv2 against the stored NT hash
+    (`unicodePwd`, `sambaNTPassword` or a clear-text `userPassword`);
+  - `Ntlm`, `NtlmNegotiateMessage`, `NtlmChallengeMessage`,
+    `NtlmAuthenticateMessage`, `Ntlm.ntHash`. The AD emulator enables NTLM
+    by default. Not supported: signing / sealing, the MIC, channel binding,
+    Kerberos.
+- Active Directory emulator:
+  - `nTSecurityDescriptor` is modelled (`SecurityDescriptor`, `Ace`,
+    `AccessMask`, the SDDL parser / formatter `Sddl`) and, with
+    `enforceSecurityDescriptors`, evaluated (`AdAccessEvaluator`): read /
+    write property and property set, create / delete child, delete,
+    rename, and the change / reset-password extended rights, with dynamic
+    inheritance from the ancestors. `grant(dn, rights, trustee:, objectType:)`
+    delegates rights; new objects get their class `defaultSecurityDescriptor`
+    with the creator as owner.
+  - Tombstones and recycle bin: a delete moves the object to
+    `CN=Deleted Objects` (`isDeleted`, `lastKnownParent`,
+    `msDS-LastKnownRDN`); the Show Deleted control (`1.2.840.113556.1.4.417`,
+    and `...2064`) reveals them; restore with that control (clear `isDeleted`,
+    set the DN) or `restoreDeletedObject(...)`; `collectTombstones()` and a
+    `tombstoneLifetime`.
+  - PSO (fine-grained password policy): `msDS-PasswordSettings` /
+    `msDS-PasswordSettingsContainer`, `addPasswordSettings(...)`, resultant
+    PSO by precedence (ties by `objectGUID`) through `msDS-PSOAppliesTo`,
+    the constructed `msDS-ResultantPSO`, and `passwordPolicyFor(user)` used
+    for checks, lockout and expiry.
+  - `ActiveDirectoryEmulator(backend:)` persists the domain (USN / RID
+    counters restored on load).
+- ldifde importer: `AdLdifImporter` loads an Active Directory LDIF export
+  (OUs, groups, accounts, attributes), handling base64, folded lines,
+  `changetype`, linked attributes and base64 `objectGUID` / `objectSid`.
+  Password material is preserved VERBATIM by default (a 16-byte
+  `unicodePwd` NT hash is kept, not re-hashed), so a LOCAL fixture can test
+  NTLM against real hashes; `anonymizePasswords` drops it for a safe
+  fixture. No real directory data ships with this package: the tests and
+  examples use only synthetic LDIF and the invented test password
+  `Senha@Teste1`.
+- CLI: `dart run dartdap_plus:ldap_server` (also the `dartdap_ldap_server`
+  executable) starts a generic or AD server from LDIF / a config file, with
+  LDAP / LDAPS / StartTLS, a file backend, indexes, an ACL, NTLM, the
+  connection limits and a SIGINT graceful shutdown.
+- Benchmark: `tool/benchmark.dart` (bulk add, indexed vs scanned searches,
+  in-chain membership, over-the-wire throughput, file backend add / replay /
+  compaction); the numbers are in the README.
+- New schema data: the `msDS-PasswordSettings(Container)` classes, each
+  attribute's `attributeSecurityGUID` (property sets) and each class's
+  `defaultSecurityDescriptor`.
+
+Behaviour changes (still compatible):
+- `InMemoryDirectory.search` returns entries in insertion order as before,
+  but a subtree search that uses indexes returns candidates ordered by
+  insertion sequence (same set, same order); base and one-level searches
+  are served from the child index.
+- In the AD emulator a plain delete now tombstones the object (it moves to
+  `CN=Deleted Objects` instead of disappearing); use the tree-delete
+  control, or `InMemoryDirectory.delete` directly, for a hard delete.
+  Searches exclude tombstones unless the Show Deleted control is sent.
+- The AD emulator enables NTLM by default (`ntlm: false` to disable) and
+  seeds a `CN=Deleted Objects` and a `Password Settings Container`.
+
 ## 0.15.0
 
 - Active Directory emulator, `package:dartdap_plus/active_directory.dart`

@@ -129,6 +129,32 @@ class _FuturePendingOp extends _PendingOp {
 
 //================================================================
 
+// One step of a multi-step bind (NTLM, SASL).
+class _BindStepPendingOp extends _PendingOp {
+  final completer = Completer<LdapBindResult>();
+
+  _BindStepPendingOp(super.m);
+
+  @override
+  bool processResult(ResponseOp op) {
+    var r = op.ldapResult;
+    if (r.resultCode == ResultCode.OK || r.resultCode == ResultCode.SASL_BIND_IN_PROGRESS) {
+      completer.complete(r is LdapBindResult ? r : LdapBindResult(r, null, const []));
+    } else {
+      completer.completeError(r.exceptionFromResultCode());
+    }
+    done();
+    return true;
+  }
+
+  @override
+  void abort(Object error) {
+    if (!completer.isCompleted) completer.completeError(error);
+  }
+}
+
+//================================================================
+
 // A pending extended operation: completes with the result, response name
 // and value.
 class _ExtendedPendingOp extends _PendingOp {
@@ -306,6 +332,19 @@ class ConnectionManager {
 
   //----------------------------------------------------------------
   /// Process an extended operation (RFC 4511 4.12).
+  /// Sends one step of a multi-step bind: completes with the result when
+  /// it is success or saslBindInProgress (with the server credentials),
+  /// with an exception otherwise.
+  Future<LdapBindResult> processBindStep(BindRequest rop, {List<Control> controls = const <Control>[]}) {
+    if (isClosed()) {
+      throw LdapUsageException('not connected');
+    }
+    var m = LDAPMessage(++_nextMessageId, rop, controls);
+    var op = _BindStepPendingOp(m);
+    _queueOp(op);
+    return op.completer.future;
+  }
+
   Future<LdapExtendedResult> processExtended(ExtendedRequest rop, {List<Control> controls = const <Control>[]}) {
     if (isClosed()) {
       throw LdapUsageException('not connected');

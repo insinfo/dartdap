@@ -21,7 +21,11 @@
 library;
 
 export 'server.dart';
+export 'src/ad/ad_access.dart';
 export 'src/ad/ad_emulator.dart';
 export 'src/ad/ad_errors.dart';
 export 'src/ad/ad_types.dart';
+export 'src/ad/ldifde_importer.dart';
 export 'src/ad/password_policy.dart';
+export 'src/ad/sddl.dart';
+export 'src/ad/security_descriptor.dart';

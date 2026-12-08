@@ -14,6 +14,16 @@ import 'client.dart';
 ///
 /// ## Properties
 ///
+/// How [LdapConnection.bindNtlm] carries the NTLM messages.
+enum NtlmBindMechanism {
+  /// Microsoft's Sicily bind (sicilyNegotiate / sicilyResponse), as used by
+  /// Active Directory clients.
+  sicily,
+
+  /// SASL GSS-SPNEGO with raw NTLMSSP tokens.
+  gssSpnego,
+}
+
 /// An LdapConnection is defined by the network connection and the LDAP binding.
 ///
 /// The network connection is determined by the hostname, whether SSL/TLS is
@@ -111,6 +121,8 @@ class LdapConnection extends Ldap {
   BindRequest? _lastBindRequest;
   // the controls sent with the last bind request (replayed on reconnect)
   List<Control> _lastBindControls = const <Control>[];
+  // replays the last successful NTLM bind on reconnect
+  Future<LdapResult> Function()? _lastNtlm;
 
   //----------------------------------------------------------------
   // Hostname
@@ -299,7 +311,10 @@ class LdapConnection extends Ldap {
     await close();
     await open();
     if (_useStartTls) await startTls();
-    if (_lastBindRequest != null) {
+    var ntlm = _lastNtlm;
+    if (ntlm != null) {
+      await ntlm();
+    } else if (_lastBindRequest != null) {
       await _doBind(_lastBindRequest!, _lastBindControls);
     }
   }
@@ -355,8 +370,72 @@ class LdapConnection extends Ldap {
       state = ConnectionState.bound;
       _lastBindRequest = bindRequest;
       _lastBindControls = controls;
+      _lastNtlm = null;
     }
     return r;
+  }
+
+  /// NTLM bind (MS-NLMP) as [user] of [domain] (the NetBIOS or DNS domain
+  /// name, as Windows clients send it), with [password]; or with the NT
+  /// hash of the password ([ntHash], 16 bytes) instead.
+  ///
+  /// The three NTLM messages are exchanged with Microsoft's "Sicily" bind
+  /// ([NtlmBindMechanism.sicily], the default, as Active Directory and
+  /// most Windows tools do) or inside SASL `GSS-SPNEGO`
+  /// ([NtlmBindMechanism.gssSpnego], raw NTLMSSP tokens, as accepted by
+  /// Active Directory and Samba). The response is NTLMv2 unless [ntlmV1] is
+  /// set. Only authentication is done: the session is not signed or sealed
+  /// (use LDAPS / StartTLS to protect it); servers that require LDAP
+  /// signing refuse it with strongerAuthRequired.
+  Future<LdapResult> bindNtlm(
+      {required String domain,
+      required String user,
+      String? password,
+      List<int>? ntHash,
+      String workstation = '',
+      NtlmBindMechanism mechanism = NtlmBindMechanism.sicily,
+      bool ntlmV1 = false,
+      List<Control> controls = const <Control>[]}) async {
+    if ((password == null) == (ntHash == null)) {
+      throw ArgumentError('Give either password or ntHash');
+    }
+    var hash = ntHash ?? Ntlm.ntHash(password!);
+    loggerConnection.fine('bind: NTLM $domain\$user');
+    Future<LdapResult> run() async {
+      var negotiate = NtlmNegotiateMessage().encode();
+      LdapBindResult first;
+      if (mechanism == NtlmBindMechanism.sicily) {
+        first = await _cmgr.processBindStep(SicilyBindRequest(DN(''), SicilyBindRequest.NEGOTIATE, negotiate),
+            controls: controls);
+      } else {
+        first = await _cmgr.processBindStep(SaslBindRequest(DN(''), 'GSS-SPNEGO', negotiate), controls: controls);
+      }
+      var token = mechanism == NtlmBindMechanism.sicily ? first.matchedDnBytes : first.serverSaslCredentials;
+      var raw = token == null ? null : Ntlm.unwrap(token);
+      if (raw == null || Ntlm.messageType(raw) != 2) {
+        throw LdapUsageException('The server did not answer with an NTLM challenge');
+      }
+      var challenge = NtlmChallengeMessage.parse(raw);
+      var auth = ntlmV1
+          ? NtlmAuthenticateMessage.v1(challenge, domain, user, hash, workstation: workstation)
+          : NtlmAuthenticateMessage.v2(challenge, domain, user, hash, workstation: workstation);
+      LdapBindResult r;
+      if (mechanism == NtlmBindMechanism.sicily) {
+        r = await _cmgr.processBindStep(SicilyBindRequest(DN(''), SicilyBindRequest.RESPONSE, auth.encode()),
+            controls: controls);
+      } else {
+        r = await _cmgr.processBindStep(SaslBindRequest(DN(''), 'GSS-SPNEGO', auth.encode()), controls: controls);
+      }
+      if (r.resultCode != ResultCode.OK) throw r.exceptionFromResultCode();
+      state = ConnectionState.bound;
+      _lastBindRequest = null;
+      _lastNtlm = run;
+      return r;
+    }
+
+    _bindDN = DN('');
+    _password = '';
+    return run();
   }
 
   @override

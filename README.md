@@ -10,7 +10,7 @@
 
 ```yaml
 dependencies:
-  dartdap_plus: ^0.15.0
+  dartdap_plus: ^0.16.0
 ```
 
 ```dart
@@ -133,10 +133,12 @@ await server.listenSecure(cert.securityContext(), port: 10636); // ldaps://
 await server.close();
 ```
 
-* `LdapServer(InMemoryDirectory directory, {List<LdapServerInterceptor>? interceptors, int maxSizeLimit = 0, int maxPageSize = 0, bool allowAnonymousBind = true, Set<LdapOperationType>? authenticationRequired, int authenticationRequiredResultCode, String authenticationRequiredMessage, Map<String, String>? additionalBindCredentials, Set<String>? supportedControls, Set<String>? supportedExtensions, SecurityContext? startTlsContext, bool requestClientCertificate = false, int maxTimeLimit = 0, certificateMapper})`
+* `LdapServer(InMemoryDirectory directory, {List<LdapServerInterceptor>? interceptors, int maxSizeLimit = 0, int maxPageSize = 0, bool allowAnonymousBind = true, Set<LdapOperationType>? authenticationRequired, int authenticationRequiredResultCode, String authenticationRequiredMessage, Map<String, String>? additionalBindCredentials, Set<String>? supportedControls, Set<String>? supportedExtensions, SecurityContext? startTlsContext, bool requestClientCertificate = false, int maxTimeLimit = 0, certificateMapper, NtlmAuthenticator? ntlm, int maxConnections = 0, int maxConnectionsPerAddress = 0, Duration? idleTimeout})`
   with `Future<int> listen({Object address = '127.0.0.1', int port = 0})`,
   `Future<int> listenSecure(SecurityContext context, {Object address = '127.0.0.1', int port = 0})`,
-  `port`, `securePort`, `listeners`, `connectionCount` and `Future<void> close()`.
+  `port`, `securePort`, `listeners`, `connectionCount`, `Future<void> close()`
+  and `Future<int> shutdown({Duration timeout})` (graceful: stop listening,
+  drain the operations in progress, send a notice of disconnection, close).
   Many concurrent connections; bind, search, add, modify, delete, modify DN,
   compare, abandon and unbind. Request and response controls are decoded /
   encoded; unsupported critical controls get unavailableCriticalExtension.
@@ -152,19 +154,42 @@ await server.close();
     (with the old one), `additionalBindCredentials` DNs change any password;
     without a new password the server generates one. The password goes to the
     first of `directory.passwordAttributes`.
-* Binds: simple, anonymous (`allowAnonymousBind`) and SASL EXTERNAL with a
+* Binds: simple, anonymous (`allowAnonymousBind`), SASL EXTERNAL with a
   TLS client certificate (LDAPS or StartTLS with `requestClientCertificate`;
   the certificate must be trusted by the server context, e.g.
-  `clientCert.trustedBy(serverCert.securityContext())`). The certificate
-  subject is the bind DN (`certificateMapper` changes the mapping); an
-  `authzId` of `dn:<the same DN>` is accepted.
+  `clientCert.trustedBy(serverCert.securityContext())`; the certificate
+  subject is the bind DN, `certificateMapper` changes the mapping; an
+  `authzId` of `dn:<the same DN>` is accepted) and NTLM when an
+  `NtlmAuthenticator` is set (see below).
+* NTLM (MS-NLMP), when `ntlm` is set: the Sicily bind used by Active
+  Directory clients and SASL `GSS-SPNEGO` with NTLMSSP tokens; the server
+  sends a challenge and checks NTLMv2 / LMv2 (and NTLMv1 with `allowNtlmV1`)
+  against the account's NT hash (`NtlmAuthenticator`: `unicodePwd`,
+  `sambaNTPassword` or a clear-text `userPassword`, or a custom resolver).
+  Client side: `LdapConnection.bindNtlm(domain:, user:, password:` or
+  `ntHash:)`. Supported: authentication only. Not supported: message
+  signing / sealing (use TLS for confidentiality), the MIC, channel binding
+  (EPA) and Kerberos; a server that requires LDAP signing is not emulated.
+* Connection limits and lifecycle: `maxConnections`,
+  `maxConnectionsPerAddress` (extra connections get a busy notice of
+  disconnection), `idleTimeout`, and `shutdown()` for a graceful stop.
+* Observability: `events` (a broadcast `Stream<LdapServerEvent>`: connection
+  opened / closed / rejected, each completed operation with its type, DN,
+  result, duration and entry count, shutdown) and `metrics`
+  (`LdapServerMetrics`). Neither carries passwords or credentials.
+* Access control: add an `AccessControl` interceptor with ordered
+  `AccessRule`s (base / scope, rights read / search / compare / write / add /
+  delete / rename, allow / deny, attribute lists, an optional filter, and
+  subjects anyone / anonymous / authenticated / self / `dn:` / `subtree:` /
+  `group:`), `defaultAllow`, administrator bypass; searches drop unreadable
+  entries and attributes. JSON config via `AccessControl.fromJson`.
 * Controls (`supportedControls`): simple paged results (`.319`, with
   cookies), server side sort (RFC 2891, `.473` / `.474`: several keys,
   reverse order, ordering rules from the schema or by OID, also with
   paging), tree delete (`.805`), permissive modify (`.1413`) and ManageDsaIT
   (`2.16.840.1.113730.3.4.2`, accepted; there are no referral objects).
-  Show deleted (`.417`) is not supported: deleted entries are removed, there
-  are no tombstones.
+  The Active Directory emulator adds the Show Deleted control (`.417`) and
+  tombstones (see below); the generic server itself keeps no tombstones.
 * Search time limit: the client `timeLimit`, capped by `maxTimeLimit`, ends
   the search with timeLimitExceeded (3).
 * Root DSE: `namingContexts`, `supportedLDAPVersion`, `supportedControl`,
@@ -180,6 +205,19 @@ await server.close();
   (`*`, `+`, `1.1`, operational attributes), `getEntry`, `checkPassword`,
   `importLdif`, `exportLdif`, `rootDse`. Failures throw `LdapServerException`
   with the LDAP result code.
+* Persistence: `InMemoryDirectory(backend: FileDirectoryBackend('data/dir'))`
+  stores the entries in an LDIF snapshot plus a CRC-protected, append-only
+  journal, safe against crashes and power loss (atomic snapshot replace on
+  compaction, an exclusive lock per folder). Reads are always from memory.
+  `close()`, `compact()`, and `MemoryDirectoryBackend` (the default). Every
+  write is atomic (a failed plugin / schema / backend commit rolls back);
+  `transaction(() { ... })` groups writes into one atomic unit and one
+  commit.
+* Indexes: `addIndex(attr, {equality = true, presence = true, substring = false})`
+  keeps equality, presence and 3-gram substring indexes used by `search` to
+  plan candidates for AND / OR / equality / presence / substring filters,
+  instead of scanning. Base and one-level searches use the DN child index.
+  `removeIndex`, `indexedAttributes`.
 * Filters: and, or, not, equality, substrings, `>=`, `<=` (numeric for
   integers), present, approx and extensible match with
   `LDAP_MATCHING_RULE_IN_CHAIN` (`1.2.840.113556.1.4.1941`, real nested
@@ -195,9 +233,45 @@ await server.close();
   `clientSecurityContext()` and `trustedBy(context)`. With `subject` (a DN)
   it is also a TLS client certificate for SASL EXTERNAL.
 
-Out of scope for the server: NTLM, Kerberos / GSSAPI, DIGEST-MD5 and other
-SASL mechanisms, referrals, replication (multi-master, DirSync, syncrepl),
-persistent search and transactions.
+Out of scope for the server: Kerberos / GSSAPI, DIGEST-MD5 and other SASL
+mechanisms, NTLM signing / sealing and channel binding, referrals,
+replication (multi-master, DirSync, syncrepl) and persistent search.
+
+#### Command line server
+
+`dart run dartdap_plus:ldap_server` (the `dartdap_ldap_server` executable)
+starts a generic or Active Directory server from LDIF files or a JSON config,
+with LDAP / LDAPS / StartTLS, a file backend (`--data`), indexes (`--index`),
+an ACL (`--acl`), NTLM, connection limits and a SIGINT graceful shutdown. See
+`--help`.
+
+```sh
+dart run dartdap_plus:ldap_server --base dc=example,dc=com --ldif seed.ldif --ldaps
+dart run dartdap_plus:ldap_server --ad --domain corp.example.com --import-ldif export.ldf
+```
+
+#### Benchmark
+
+`dart run tool/benchmark.dart [users] [--data <dir>]` builds a directory with
+nested groups and measures the directory and the server. Example on one
+machine (Dart 3.6.2, 10 000 users; your numbers will differ — run it
+yourself):
+
+| operation                         | count | time     | throughput |
+| --------------------------------- | ----- | -------- | ---------- |
+| bulk add (no index)               | 10000 | 431 ms   | 23193/s    |
+| equality search, no index (scan)  | 200   | 6577 ms  | 30/s       |
+| substring search, no index (scan) | 50    | 1737 ms  | 28/s       |
+| equality search, indexed          | 200   | 11 ms    | 17610/s    |
+| substring search, indexed         | 200   | 73 ms    | 2724/s     |
+| in-chain membership (depth 50)    | 100   | 15403 ms | 6/s        |
+| over the wire bind+search         | 500   | 1052 ms  | 475/s      |
+| file backend add (fsync each)     | 5000  | 7758 ms  | 644/s      |
+| file backend recovery (replay)    | 5001  | 155 ms   | 32093/s    |
+| file backend compaction           | 5001  | 132 ms   | 37640/s    |
+
+Equality search goes from a full scan (30/s) to an index lookup (17 610/s),
+about 580x on 10 000 entries.
 
 #### Schema (RFC 4512)
 
@@ -344,9 +418,11 @@ var directory = InMemoryDirectory(baseDns: ['dc=example,dc=com'])
 
 `ActiveDirectoryEmulator` turns the in-memory server into a functional clone
 of an Active Directory domain controller, for tests, labs and small setups.
-It is not Active Directory: there is no NTLM, Kerberos, replication, Group
-Policy nor security descriptors (see the differences below), but LDAP
-applications see the behaviour they expect from a domain controller.
+It is not Active Directory: there is no Kerberos, replication, Group Policy,
+DNS or trusts (see the differences below), but it does NTLM binds,
+`nTSecurityDescriptor` evaluation and delegation, tombstones / recycle bin
+and fine-grained password policies, so LDAP applications see the behaviour
+they expect from a domain controller.
 
 ```dart
 import 'package:dartdap_plus/active_directory.dart';
@@ -454,6 +530,38 @@ What it does:
   server's `additionalBindCredentials`) write everything; users change their
   own password and the personal attributes of their entry
   (`selfWritableAttributes`); the rest is `00000005` insufficientAccessRights.
+  With `enforceSecurityDescriptors: true` the object `nTSecurityDescriptor`
+  is also evaluated (`AdAccessEvaluator`, `SecurityDescriptor`, `Ace`,
+  `AccessMask`, the SDDL parser `Sddl`): read / write property and property
+  set, create / delete child, delete, rename and the change / reset-password
+  extended rights, with dynamic inheritance from the ancestors. `ad.grant(dn,
+  AccessMask.writeProp, trustee: '<sid or alias>', objectType: 'description')`
+  delegates a right (typical OU delegation); new objects get their class
+  `defaultSecurityDescriptor` with the creator as owner.
+* **NTLM**: enabled by default (`ntlm: false` to disable); clients bind with
+  `LdapConnection.bindNtlm(domain: 'CORP', user: 'ana', password: ...)` (or
+  `ntHash:`), validated against `unicodePwd`. Bad NTLM passwords count toward
+  lockout like simple binds.
+* **Tombstones and recycle bin**: a delete moves the object to
+  `CN=Deleted Objects` (`isDeleted`, `lastKnownParent`, `msDS-LastKnownRDN`);
+  searches hide tombstones unless the Show Deleted control
+  (`1.2.840.113556.1.4.417`) is sent; restore with that control (delete
+  `isDeleted`, set `distinguishedName`) or `ad.restoreDeletedObject(dn)`,
+  which also restores group memberships; `ad.collectTombstones()` removes
+  tombstones past `tombstoneLifetime`. A tree delete is still a hard delete.
+* **Fine-grained password policy (PSO)**: `ad.addPasswordSettings(name,
+  policy, precedence:, appliesTo: [...])` creates an `msDS-PasswordSettings`
+  object in the Password Settings Container; the resultant PSO (direct links
+  first, then group links, lowest precedence, ties by `objectGUID`) drives
+  the checks, lockout and expiry (`ad.passwordPolicyFor(dn)`) and is read as
+  the constructed `msDS-ResultantPSO`.
+* **Persistence**: `ActiveDirectoryEmulator(backend: FileDirectoryBackend(...))`
+  keeps the domain on disk; the USN and RID counters are restored on load.
+* **ldifde import**: `AdLdifImporter(ad).import(ldifText)` loads a real-AD
+  LDIF export (OUs, groups, accounts, attributes). Password material is
+  preserved VERBATIM by default (a 16-byte `unicodePwd` NT hash is kept, not
+  re-hashed), so a LOCAL fixture can test NTLM against real hashes;
+  `anonymizePasswords` drops it. No real data ships with this package.
 * **TLS**: LDAPS and StartTLS (`ad.createServer(startTlsContext: ...)`);
   `unicodePwd` writes work after StartTLS, as on a domain controller. The
   root DSE lists StartTLS and "Who am I?" (answered as `u:CORP\login`);
@@ -472,24 +580,26 @@ random generator (`random`) can be given for reproducible tests.
 
 Differences from a real domain controller:
 
-* No NTLM, Kerberos / GSSAPI, GSS-SPNEGO or DIGEST-MD5, replication
-  (DirSync, multi-master), global catalog, Group Policy, DNS, trusts, the
-  recycle bin or tombstones (no show deleted control). Simple binds and SASL
-  EXTERNAL only.
-* Access control is the simple model above: `nTSecurityDescriptor` is stored
-  but not evaluated (no ACLs, no "User cannot change password" ACE; the
-  `PASSWD_CANT_CHANGE` flag is honoured instead).
-* The schema is a subset (24 classes, 497 attributes of Windows Server 2008
-  R2); `objectClass` values outside it are refused.
+* No Kerberos / GSSAPI or DIGEST-MD5, no NTLM signing / sealing, MIC or
+  channel binding, no replication (DirSync, multi-master), global catalog,
+  Group Policy, DNS or trusts. Binds: simple, SASL EXTERNAL and NTLM
+  (NTLMv1 / NTLMv2 over Sicily and GSS-SPNEGO).
+* `nTSecurityDescriptor` is evaluated only with `enforceSecurityDescriptors`
+  (off by default, where the simple admin / self model above applies); the
+  SACL (auditing) is stored but not acted on.
+* The schema is a subset (26 classes, 508 attributes of Windows Server 2008
+  R2, including the PSO classes); `objectClass` values outside it are
+  refused.
 * Passwords are kept as NT hashes only (no Kerberos keys,
-  `supplementalCredentials` or LM hashes); fine-grained password policies
-  (PSOs) are not supported.
+  `supplementalCredentials` or LM hashes).
 * `tokenGroups` has no SIDs of other domains, `sIDHistory` nor
   well known SIDs such as Authenticated Users.
 * `DSID-...` values and some message texts differ.
 
-See [example/active_directory.dart](example/active_directory.dart) and
-`test/active_directory_test.dart`.
+See [example/active_directory.dart](example/active_directory.dart),
+[example/ntlm_and_importer.dart](example/ntlm_and_importer.dart),
+[example/persistent_server.dart](example/persistent_server.dart),
+`test/active_directory_test.dart` and `test/features_0_16_test.dart`.
 
 ---
 
