@@ -1,16 +1,15 @@
 # dartdap_plus
 
-> **Unofficial fork of [dartdap](https://github.com/wstrange/dartdap)**
-> (by Warren Strange and contributors), maintained for the Jubarte project.
+> Fork of https://github.com/wstrange/dartdap
+>
 > It is based on dartdap 0.11.3 and adds extensible match filters, request
-> controls on every LDAP operation, an in-memory LDAP server with LDAP schemas and an
-> Active Directory emulator for tests. All credit for the original library goes
-> to the dartdap authors (see [AUTHORS](AUTHORS) and [LICENSE](LICENSE)).
-> Source: https://github.com/insinfo/dartdap
+> controls on every LDAP operation, an in-memory LDAP server with LDAP schemas
+> and an Active Directory emulator for tests, among other important
+> improvements.
 
 ```yaml
 dependencies:
-  dartdap_plus: ^0.16.1
+  dartdap_plus: ^0.16.2
 ```
 
 ```dart

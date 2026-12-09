@@ -1,4 +1,9 @@
 # Change Log
+## 0.16.2
+
+Documentation only: the README introduction and the package description were
+rewritten. No code change.
+
 ## 0.16.1
 
 Compatible with 0.16.0: no API change. Only the client changed.
@@ -218,7 +223,7 @@ Behaviour changes (still compatible):
 
 ## 0.12.0 (dartdap_plus)
 
-First release of `dartdap_plus`, an unofficial fork of dartdap 0.11.3
+First release of `dartdap_plus`, a fork of dartdap 0.11.3
 (https://github.com/insinfo/dartdap).
 
 - Package renamed to `dartdap_plus`; import `package:dartdap_plus/dartdap_plus.dart`.
