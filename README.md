@@ -10,7 +10,7 @@
 
 ```yaml
 dependencies:
-  dartdap_plus: ^0.16.0
+  dartdap_plus: ^0.16.1
 ```
 
 ```dart

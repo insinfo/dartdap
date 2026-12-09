@@ -1,4 +1,18 @@
 # Change Log
+## 0.16.1
+
+Compatible with 0.16.0: no API change. Only the client changed.
+
+- Performance: the client no longer builds the text of its log records when
+  nothing listens to that level. Every entry of a search used to be turned into
+  text several times just to be thrown away; a search that returns about 11,000
+  entries is about a third faster.
+- Performance: a message that arrives in many socket reads is joined once, when
+  it is complete, instead of being copied again on every read. This matters for
+  large values (photos, certificates, groups with many members).
+- Fixed: a data event that is a view into a larger buffer was read from the
+  start of that buffer, which mixed bytes of other messages into the response.
+
 ## 0.16.0
 
 Compatible with 0.15.0: no public API was removed and no signature changed;

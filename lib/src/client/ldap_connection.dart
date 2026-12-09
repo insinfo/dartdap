@@ -441,7 +441,7 @@ class LdapConnection extends Ldap {
   @override
   Future<SearchResult> search(DN baseDN, Filter filter, List<String> attributes,
       {int scope = SearchScope.SUB_LEVEL, int sizeLimit = 0, List<Control> controls = const <Control>[]}) async {
-    loggerConnection.fine('search filter=$filter, baseDN=$baseDN');
+    loggerConnection.fine(() => 'search filter=$filter, baseDN=$baseDN');
 
     return _cmgr.processSearch(SearchRequest(baseDN, filter, attributes, scope, sizeLimit), controls);
   }

@@ -32,7 +32,7 @@ abstract class _PendingOp {
 
   void done() {
     var ms = _stopwatch.elapsedMilliseconds;
-    loggerSendLdap.fine('LDAP request serviced: $message ($ms ms)');
+    loggerSendLdap.fine(() => 'LDAP request serviced: $message ($ms ms)');
   }
 }
 
@@ -364,7 +364,7 @@ class ConnectionManager {
 
   void _handleLDAPMessage(LDAPMessage m) {
     loggerRecvLdap.finest(
-        'pending = $_pendingResponseMessages, outgoing = $_outgoingMessageQueue');
+        () => 'pending = $_pendingResponseMessages, outgoing = $_outgoingMessageQueue');
     // call response handler to figure out what kind of response
     // the message contains.
     var rop = ResponseHandler.handleResponse(m);
@@ -512,7 +512,7 @@ class ConnectionManager {
   // the pending response queue.
   void _sendMessage(_PendingOp op) {
     loggerSendLdap
-        .fine('[${op.message.messageId}] Sending LDAP message: ${op.message}');
+        .fine(() => '[${op.message.messageId}] Sending LDAP message: ${op.message}');
 
     sendLdapBytes(op.message);
     _pendingResponseMessages[op.message.messageId] = op;
@@ -540,7 +540,7 @@ class ConnectionManager {
   // Send an Ldap Message to the server.
   void sendLdapBytes(LDAPMessage m) {
     var l = m.toBytes();
-    loggerSendBytes.finest('[${m.messageId}] Bytes sending: $l');
+    loggerSendBytes.finest(() => '[${m.messageId}] Bytes sending: $l');
     _socket.add(l);
   }
 

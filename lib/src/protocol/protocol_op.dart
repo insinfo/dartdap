@@ -53,7 +53,7 @@ class ResponseOp {
 
   // parse the embedded LDAP Response
   LdapResult _parseLDAPResult(ASN1Sequence s) {
-    loggerRecvLdap.finer('Parse LDAP result: $s');
+    loggerRecvLdap.finer(() => 'Parse LDAP result: $s');
     var rc = s.elements[0] as ASN1Integer;
     var resultCode = rc.intValue;
 
@@ -65,7 +65,7 @@ class ResponseOp {
     var refURLs = <String>[];
     if (s.elements.length > 3) {
       var o = s.elements[3];
-      loggerRecvLdap.finer('Parse LDAP result: type=$o');
+      loggerRecvLdap.finer(() => 'Parse LDAP result: type=$o');
       // collect refs.... we dont really deal with these now...
       //var rs = s.elements[3] as ASN1Sequence;
       //refURLs = List.from(rs.elements);

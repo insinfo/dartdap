@@ -48,13 +48,13 @@ class SearchResultEntry extends ResponseOp {
       // TODO: For #69 printing the string values is throwin a utf8 error
       // if the value is not a utf-8 string.  Create a safe print option
       // loggerRecvLdap.finest('attribute: ${attrName.stringValue}=$valSet');
-      loggerRecvLdap.finest('attribute: ${attrName.stringValue}');
+      loggerRecvLdap.finest(() => 'attribute: ${attrName.stringValue}');
     }
 
     // controls are optional.
     if (s.elements.length >= 3) {
       var controls = s.elements[2];
-      loggerRecvLdap.finest('controls: $controls');
+      loggerRecvLdap.finest(() => 'controls: $controls');
     }
   }
 

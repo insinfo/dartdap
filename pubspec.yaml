@@ -1,5 +1,5 @@
 name: dartdap_plus
-version: 0.16.0
+version: 0.16.1
 description: >
   Unofficial fork of dartdap: LDAP v3 client for Dart, plus an in-memory LDAP server (schema, LDIF,
   LDAPS, interceptors) and an Active Directory emulator for tests.

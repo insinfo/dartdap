@@ -69,7 +69,7 @@ class LDAPMessage {
     if (controls.isNotEmpty) {
       for (var control in controls) {
         _controls.add(control.toASN1());
-        loggerSendLdap.finest('Adding control $control');
+        loggerSendLdap.finest(() => 'Adding control $control');
       }
     }
   }
